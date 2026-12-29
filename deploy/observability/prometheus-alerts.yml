@@ -1,0 +1,46 @@
+groups:
+  - name: shadow-migration-engine
+    rules:
+      - alert: MigrationCircuitBreakerTripped
+        expr: increase(migration_circuit_breaker_trips_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Shadow Migration Engine auto-rolled back to legacy"
+          description: "Circuit breaker tripped in the last 5 minutes; inspect /api/audit and /api/webhooks."
+
+      - alert: MigrationShadowQueueDropsHigh
+        expr: |
+          (
+            rate(migration_shadow_dropped_total[5m])
+            / clamp_min(rate(migration_shadow_enqueued_total[5m]) + rate(migration_shadow_dropped_total[5m]), 0.001)
+          ) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Shadow comparison queue dropping >5% of traffic"
+          description: "Modern shadow upstream may be stalled or SHADOW_WORKERS / SHADOW_QUEUE_SIZE is undersized."
+
+      - alert: MigrationShadowMismatchBurnRate
+        expr: |
+          (
+            rate(migration_shadow_mismatched_total[5m])
+            / clamp_min(rate(migration_shadow_matched_total[5m]) + rate(migration_shadow_mismatched_total[5m]), 0.001)
+          ) > 0.02
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Shadow mismatch rate exceeds 2% SLA"
+          description: "Inspect /api/clusters sorted by total dollar drift before promoting canary stage."
+
+      - alert: MigrationProxyP95OverheadHigh
+        expr: histogram_quantile(0.95, sum(rate(migration_proxy_duration_seconds_bucket[5m])) by (le)) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Shadow proxy p95 primary latency exceeded 50ms"
+          description: "Check upstream health, connection pool saturation, or CPU throttling."

@@ -421,21 +421,105 @@ func (s *Store) updateStateLocked(ctx context.Context, st MigrationState) error 
 	return err
 }
 
-// MutateState atomically applies fn to the singleton migration_state row under stateMu,
-// preventing lost-update races between concurrent parity, rule, cutover, and breaker calls.
+// MutateState atomically applies fn to the singleton migration_state row.
+// On SQLite it serializes via stateMu; on PostgreSQL it also acquires a row-level
+// SELECT ... FOR UPDATE lock inside a transaction so multiple replicas cannot lose updates.
 func (s *Store) MutateState(ctx context.Context, fn func(st *MigrationState) error) (MigrationState, error) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 
-	st, err := s.GetState(ctx)
+	if s.dialect != "postgres" {
+		st, err := s.GetState(ctx)
+		if err != nil {
+			return st, err
+		}
+		if err := fn(&st); err != nil {
+			return st, err
+		}
+		if err := s.updateStateLocked(ctx, st); err != nil {
+			return st, err
+		}
+		return st, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return MigrationState{}, err
+	}
+	st, err := scanMigrationState(tx.QueryRowContext(ctx, `
+		SELECT stage, canary_pct, sample_rate_pct, max_mismatch_rate_pct,
+		       max_error_rate_pct, max_p95_ratio,
+		       canary_allowlist_json, canary_denylist_json, canary_regions_json,
+		       breaker_window, breaker_tripped, breaker_reason, parity_flags_json, rules_json, updated_at
+		FROM migration_state WHERE id = 1 FOR UPDATE
+	`))
+	if err != nil {
+		_ = tx.Rollback()
 		return st, err
 	}
 	if err := fn(&st); err != nil {
+		_ = tx.Rollback()
 		return st, err
 	}
-	if err := s.updateStateLocked(ctx, st); err != nil {
+	flagsJSON, _ := json.Marshal(st.ParityFlags)
+	rulesJSON, _ := json.Marshal(st.Rules)
+	allowJSON, _ := json.Marshal(NormalizeList(st.CanaryAllowlist))
+	denyJSON, _ := json.Marshal(NormalizeList(st.CanaryDenylist))
+	regionsJSON, _ := json.Marshal(NormalizeList(st.CanaryRegions))
+	tripped := 0
+	if st.BreakerTripped {
+		tripped = 1
+	}
+	now := utcNow()
+	if _, err := tx.ExecContext(ctx, s.rebind(`
+		UPDATE migration_state SET
+			stage = ?, canary_pct = ?, sample_rate_pct = ?, max_mismatch_rate_pct = ?,
+			max_error_rate_pct = ?, max_p95_ratio = ?,
+			canary_allowlist_json = ?, canary_denylist_json = ?, canary_regions_json = ?,
+			breaker_window = ?, breaker_tripped = ?, breaker_reason = ?,
+			parity_flags_json = ?, rules_json = ?, updated_at = ?
+		WHERE id = 1
+	`), st.Stage, st.CanaryPct, st.SampleRatePct, st.MaxMismatchRatePct,
+		st.MaxErrorRatePct, st.MaxP95Ratio,
+		string(allowJSON), string(denyJSON), string(regionsJSON),
+		st.BreakerWindow, tripped, st.BreakerReason, string(flagsJSON), string(rulesJSON), now); err != nil {
+		_ = tx.Rollback()
 		return st, err
+	}
+	if err := tx.Commit(); err != nil {
+		return st, err
+	}
+	st.UpdatedAt = now
+	return st, nil
+}
+
+func scanMigrationState(row *sql.Row) (MigrationState, error) {
+	var st MigrationState
+	var tripped int
+	var flagsRaw, rulesRaw, allowRaw, denyRaw, regionsRaw string
+	err := row.Scan(
+		&st.Stage, &st.CanaryPct, &st.SampleRatePct, &st.MaxMismatchRatePct,
+		&st.MaxErrorRatePct, &st.MaxP95Ratio,
+		&allowRaw, &denyRaw, &regionsRaw,
+		&st.BreakerWindow, &tripped, &st.BreakerReason, &flagsRaw, &rulesRaw, &st.UpdatedAt,
+	)
+	if err != nil {
+		return st, err
+	}
+	st.BreakerTripped = tripped != 0
+	_ = json.Unmarshal([]byte(flagsRaw), &st.ParityFlags)
+	_ = json.Unmarshal([]byte(rulesRaw), &st.Rules)
+	_ = json.Unmarshal([]byte(allowRaw), &st.CanaryAllowlist)
+	_ = json.Unmarshal([]byte(denyRaw), &st.CanaryDenylist)
+	_ = json.Unmarshal([]byte(regionsRaw), &st.CanaryRegions)
+	if st.CanaryAllowlist == nil {
+		st.CanaryAllowlist = []string{}
+	}
+	if st.CanaryDenylist == nil {
+		st.CanaryDenylist = []string{}
+	}
+	if st.CanaryRegions == nil {
+		st.CanaryRegions = []string{}
 	}
 	return st, nil
 }

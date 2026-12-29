@@ -28,16 +28,17 @@ import (
 )
 
 type Server struct {
-	cfg        config.Config
-	store      *store.Store
-	router     *proxy.Router
-	backfill   *backfill.Worker
-	reconciler *dualwrite.Reconciler
-	metrics    *metrics.Registry
-	notifier   *notify.Dispatcher
-	logger     *slog.Logger
-	handler    http.Handler
-	batchSeq   atomic.Int64
+	cfg         config.Config
+	store       *store.Store
+	router      *proxy.Router
+	backfill    *backfill.Worker
+	reconciler  *dualwrite.Reconciler
+	metrics     *metrics.Registry
+	notifier    *notify.Dispatcher
+	proxyClient *http.Client
+	logger      *slog.Logger
+	handler     http.Handler
+	batchSeq    atomic.Int64
 }
 
 func New(cfg config.Config, st *store.Store, router *proxy.Router, bf *backfill.Worker, reg *metrics.Registry, logger *slog.Logger) *Server {
@@ -48,7 +49,15 @@ func New(cfg config.Config, st *store.Store, router *proxy.Router, bf *backfill.
 		backfill:   bf,
 		reconciler: dualwrite.NewReconciler(st),
 		metrics:    reg,
-		logger:     logger,
+		proxyClient: &http.Client{
+			Timeout: time.Duration(cfg.UpstreamTimeoutMS) * time.Millisecond,
+			Transport: &http.Transport{
+				MaxIdleConns:        128,
+				MaxIdleConnsPerHost: 64,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		},
+		logger: logger,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)

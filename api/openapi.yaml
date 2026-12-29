@@ -1,0 +1,301 @@
+openapi: 3.1.0
+info:
+  title: Shadow Migration Engine API
+  version: 3.0.0
+  description: >
+    Zero-downtime legacy-to-modern migration control plane supporting async shadow traffic
+    teeing, canonical equivalence diffing, Diffy A/A calibration, resumable checksummed backfills,
+    stateful dual-write ledger reconciliation, ring-based canary routing, triple-SLA circuit breaking,
+    Wilson 95% CI reverse-shadow gates, generic REST shadow passthrough, and HMAC-SHA256 alert webhooks.
+servers:
+  - url: https://shadow-migration-engine.onrender.com
+    description: Live deployment
+  - url: http://localhost:8080
+    description: Local Docker Compose / development
+security: []
+components:
+  securitySchemes:
+    AdminApiKey:
+      type: apiKey
+      in: header
+      name: X-Admin-Key
+paths:
+  /healthz:
+    get:
+      summary: Readiness and runtime metadata probe
+      responses:
+        "200":
+          description: Service ready (includes version, db_dialect, proxy_mode, admin_gated)
+        "503":
+          description: Database unreachable
+  /metrics:
+    get:
+      summary: Prometheus exposition metrics
+      responses:
+        "200":
+          description: text/plain Prometheus 0.0.4 metrics
+  /v1/billing/quote:
+    post:
+      summary: Live billing shadow proxy endpoint
+      description: Serves primary response immediately (X-Served-By-Engine) while teeing alternate engine asynchronously.
+      responses:
+        "200":
+          description: Quote response from active primary engine
+        "422":
+          description: Invalid quote payload
+        "502":
+          description: Active primary upstream error (recorded for error-rate SLA breaker)
+  /proxy/{path}:
+    post:
+      summary: Generic HTTP REST shadow proxy passthrough
+      parameters:
+        - name: path
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Shadow-Ignore-Paths
+          in: header
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Legacy upstream response with X-Shadow-Matched and X-Shadow-Diff-Count headers
+  /api/overview:
+    get:
+      summary: Control-plane summary, Wilson 95% CI upper bound, recommended sample size, and gate blockers
+      responses:
+        "200":
+          description: Overview snapshot
+  /api/traffic/batch:
+    post:
+      summary: Execute deterministic shadow traffic cohort synchronously
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Batch execution results incl. breaker_fired
+  /api/traffic/reset:
+    post:
+      summary: Clear shadow execution ledger and diff clusters
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Reset confirmed
+  /api/clusters:
+    get:
+      summary: List root-cause mismatch clusters ordered by dollar drift
+      responses:
+        "200":
+          description: Cluster array
+  /api/clusters/reevaluate:
+    post:
+      summary: Replay all open clusters against active modern candidate
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Replay summary (checked, fixed, still_open, errors)
+  /api/clusters/{sig}/replay:
+    post:
+      summary: Replay one captured cluster fixture against active modern candidate
+      security: [{ AdminApiKey: [] }, {}]
+      parameters:
+        - name: sig
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Match status and remaining diffs
+        "404":
+          description: Cluster not found
+  /api/clusters/{sig}/status:
+    post:
+      summary: Transition cluster status (open, accepted, fixed)
+      security: [{ AdminApiKey: [] }, {}]
+      parameters:
+        - name: sig
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Status updated
+  /api/clusters/{sig}/test:
+    get:
+      summary: Export runnable Go regression test fixture for cluster
+      parameters:
+        - name: sig
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Generated Go source and filename
+  /api/analytics:
+    get:
+      summary: Regional/currency drift cohorts, legacy vs modern p50/p95/p99 latency, error rate, and parity series
+      responses:
+        "200":
+          description: Analytics snapshot
+  /api/webhooks:
+    get:
+      summary: List HMAC-SHA256 signed incident alert deliveries
+      responses:
+        "200":
+          description: Delivery log array
+  /api/parity:
+    put:
+      summary: Update live modern engine parity compatibility flags and chaos injectors
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Updated migration state
+  /api/rules:
+    put:
+      summary: Update equivalence comparator rules and triple-SLA breaker thresholds
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Updated migration state
+        "422":
+          description: Out-of-range SLA parameter
+  /api/cutover/advance:
+    post:
+      summary: Promote live traffic to canary_5, canary_25, full_100, or reverse_shadow
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Stage advanced
+        "409":
+          description: Server-enforced safety gate blocked promotion
+  /api/cutover/rollback:
+    post:
+      summary: Emergency rollback snapping 100% traffic to legacy
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Rolled back to shadow
+  /api/cutover/clear-breaker:
+    post:
+      summary: Reset tripped circuit breaker after remediation
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Breaker re-armed
+  /api/cutover/rings:
+    put:
+      summary: Update canary allowlist, denylist, and region ring filter
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Updated rings
+  /api/cutover/route:
+    get:
+      summary: Preview deterministic routing decision and precedence reason for a customer/region
+      parameters:
+        - name: customer_id
+          in: query
+          schema:
+            type: string
+        - name: region
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Engine, reason, and FNV-1a bucket
+  /api/backfill:
+    get:
+      summary: Inspect latest chunked backfill job and per-chunk checksums
+      responses:
+        "200":
+          description: Backfill status
+  /api/backfill/run:
+    post:
+      summary: Run or resume chunked historical backfill with sum-cents and SHA-256 verification
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Updated job and chunk list
+        "400":
+          description: Malformed JSON body
+        "409":
+          description: Backfill already running
+  /api/backfill/reset:
+    post:
+      summary: Reset backfill jobs and chunk checksums (409 while running)
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Reset confirmed
+        "409":
+          description: Backfill already running
+  /api/dualwrite/reconcile:
+    get:
+      summary: Reconcile legacy_ledger vs modern_ledger and classify drift
+      responses:
+        "200":
+          description: Reconciliation report
+  /api/dualwrite/write:
+    post:
+      summary: Execute single idempotent dual-write mutation with optional fault injection
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Write outcome
+  /api/dualwrite/simulate:
+    post:
+      summary: Simulate batch of dual-write ledger mutations with controlled skew faults
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Simulation summary and reconciliation report
+  /api/dualwrite/repair:
+    post:
+      summary: Bidirectionally repair drifted ledger rows (legacy_to_modern or modern_to_legacy)
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Repair counts and updated reconciliation report
+  /api/dualwrite/reset:
+    post:
+      summary: Clear dual-write ledgers and events
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Ledgers cleared
+  /api/calibration/run:
+    post:
+      summary: Run Diffy-style A/A baseline calibration to discover volatile JSON paths
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Suggested ignore and unordered array paths
+  /api/calibration/apply:
+    post:
+      summary: Merge Diffy-discovered volatile paths into equivalence rules
+      security: [{ AdminApiKey: [] }, {}]
+      responses:
+        "200":
+          description: Updated migration state
+  /api/proxy/logs:
+    get:
+      summary: List recent generic REST shadow proxy comparisons
+      responses:
+        "200":
+          description: Log entries and active proxy mode
+  /api/audit:
+    get:
+      summary: Immutable migration audit ledger
+      responses:
+        "200":
+          description: Audit entries
+  /api/export/audit.csv:
+    get:
+      summary: Formula-injection-safe CSV audit export
+      responses:
+        "200":
+          description: text/csv attachment

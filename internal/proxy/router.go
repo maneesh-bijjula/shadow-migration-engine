@@ -52,6 +52,11 @@ func NewRouter(cfg config.Config, st *store.Store, reg *metrics.Registry, logger
 		metrics: reg,
 		httpClient: &http.Client{
 			Timeout: time.Duration(cfg.UpstreamTimeoutMS) * time.Millisecond,
+			Transport: &http.Transport{
+				MaxIdleConns:        128,
+				MaxIdleConnsPerHost: 64,
+				IdleConnTimeout:     90 * time.Second,
+			},
 		},
 		shadowCh: make(chan shadowTask, cfg.ShadowQueueSize),
 		ctx:      ctx,
@@ -505,6 +510,12 @@ func (r *Router) evaluateCircuitBreaker(ctx context.Context) bool {
 // when MODERN_UPSTREAM_URL is set, otherwise using the built-in billing engine.
 func (r *Router) EvaluateModern(ctx context.Context, req engines.QuoteRequest, flags engines.ParityFlags) (engines.QuoteResponse, error) {
 	return r.callModern(ctx, req, flags)
+}
+
+// EvaluateLegacy evaluates the legacy primary via LEGACY_UPSTREAM_URL when configured,
+// otherwise using the built-in reference legacy billing engine.
+func (r *Router) EvaluateLegacy(ctx context.Context, req engines.QuoteRequest) (engines.QuoteResponse, error) {
+	return r.callLegacy(ctx, req)
 }
 
 func (r *Router) callLegacy(ctx context.Context, req engines.QuoteRequest) (engines.QuoteResponse, error) {

@@ -1,0 +1,67 @@
+{
+  "title": "Shadow Migration Engine — Control Plane",
+  "uid": "shadow-migration-engine-v3",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["migration", "shadow-traffic", "canary", "sre"],
+  "panels": [
+    {
+      "id": 1,
+      "title": "Primary Request Rate by Engine (RPS)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "sum by (engine) (rate(migration_proxy_requests_total[1m]))", "legendFormat": "{{engine}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Primary Latency p50 / p95 / p99 (ms)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "1000 * histogram_quantile(0.50, sum by (le) (rate(migration_proxy_duration_seconds_bucket[5m])))", "legendFormat": "p50" },
+        { "expr": "1000 * histogram_quantile(0.95, sum by (le) (rate(migration_proxy_duration_seconds_bucket[5m])))", "legendFormat": "p95" },
+        { "expr": "1000 * histogram_quantile(0.99, sum by (le) (rate(migration_proxy_duration_seconds_bucket[5m])))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Shadow Match Rate (%)",
+      "type": "gauge",
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "100 * (migration_shadow_matched_total / clamp_min(migration_shadow_matched_total + migration_shadow_mismatched_total, 1))" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Circuit Breaker Trips",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 8 },
+      "targets": [
+        { "expr": "migration_circuit_breaker_trips_total" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Shadow Queue Depth & Backpressure Drops",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "migration_shadow_queue_depth", "legendFormat": "queue depth" },
+        { "expr": "rate(migration_shadow_dropped_total[1m])", "legendFormat": "drops/s" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Mismatch Rate by Root-Cause Category",
+      "type": "barchart",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "migration_shadow_mismatches_by_category", "legendFormat": "{{category}}" }
+      ]
+    }
+  ]
+}

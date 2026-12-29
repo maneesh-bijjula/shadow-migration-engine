@@ -202,18 +202,28 @@ func (s *Server) handleCalibrationRun(w http.ResponseWriter, r *http.Request) {
 	reqs := engines.GenerateTrafficBatch(body.Count, time.Now().UnixNano()%100000+777)
 	pairs := make([][2][]byte, 0, len(reqs))
 	for i, req := range reqs {
-		a := engines.EvaluateLegacy(req)
+		a, err := s.router.EvaluateLegacy(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "calibration legacy call A failed: " + err.Error()})
+			return
+		}
 		reqB := req
 		reqB.RequestID = fmt.Sprintf("%s-repeat-%d", req.RequestID, i)
-		b := engines.EvaluateLegacy(reqB)
-		// Perturb volatile metadata and tax line ordering on repeated baseline calls (simulating Diffy A/A).
-		b.ComputedAt = time.Now().UTC().Add(time.Duration(i+1) * time.Millisecond).Format(time.RFC3339Nano)
-		if len(b.TaxLines) > 1 {
-			rev := make([]engines.TaxLineOutput, len(b.TaxLines))
-			for j := range b.TaxLines {
-				rev[j] = b.TaxLines[len(b.TaxLines)-1-j]
+		b, err := s.router.EvaluateLegacy(r.Context(), reqB)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "calibration legacy call B failed: " + err.Error()})
+			return
+		}
+		// Only synthesize volatile jitter in built-in demo mode; external upstreams report real volatility.
+		if s.cfg.LegacyUpstreamURL == "" {
+			b.ComputedAt = time.Now().UTC().Add(time.Duration(i+1) * time.Millisecond).Format(time.RFC3339Nano)
+			if len(b.TaxLines) > 1 {
+				rev := make([]engines.TaxLineOutput, len(b.TaxLines))
+				for j := range b.TaxLines {
+					rev[j] = b.TaxLines[len(b.TaxLines)-1-j]
+				}
+				b.TaxLines = rev
 			}
-			b.TaxLines = rev
 		}
 		ra, _ := json.Marshal(a)
 		rb, _ := json.Marshal(b)
@@ -296,14 +306,14 @@ func (s *Server) handleGenericShadowProxy(w http.ResponseWriter, r *http.Request
 	if s.cfg.GenericLegacyURL != "" && s.cfg.GenericModernURL != "" {
 		mode = "external-http"
 		t0 := time.Now()
-		legStatus, legBody, err = forwardGeneric(r.Context(), s.cfg.GenericLegacyURL+subPath, r, bodyBytes)
+		legStatus, legBody, err = forwardGeneric(r.Context(), s.proxyClient, s.cfg.GenericLegacyURL+subPath, r, bodyBytes)
 		legMS = float64(time.Since(t0).Microseconds()) / 1000.0
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "legacy proxy upstream failed: " + err.Error()})
 			return
 		}
 		t1 := time.Now()
-		modStatus, modBody, err = forwardGeneric(r.Context(), s.cfg.GenericModernURL+subPath, r, bodyBytes)
+		modStatus, modBody, err = forwardGeneric(r.Context(), s.proxyClient, s.cfg.GenericModernURL+subPath, r, bodyBytes)
 		modMS = float64(time.Since(t1).Microseconds()) / 1000.0
 		if err != nil {
 			modStatus = http.StatusBadGateway
@@ -346,7 +356,7 @@ func (s *Server) handleGenericShadowProxy(w http.ResponseWriter, r *http.Request
 	_, _ = w.Write(legBody)
 }
 
-func forwardGeneric(ctx context.Context, targetURL string, orig *http.Request, body []byte) (int, []byte, error) {
+func forwardGeneric(ctx context.Context, client *http.Client, targetURL string, orig *http.Request, body []byte) (int, []byte, error) {
 	if orig.URL.RawQuery != "" {
 		targetURL += "?" + orig.URL.RawQuery
 	}
@@ -362,7 +372,6 @@ func forwardGeneric(ctx context.Context, targetURL string, orig *http.Request, b
 			req.Header.Add(k, v)
 		}
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
