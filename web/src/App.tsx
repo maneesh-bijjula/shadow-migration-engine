@@ -11,6 +11,7 @@ import {
   FileCode2,
   GitCompareArrows,
   History,
+  Layers,
   PauseCircle,
   Play,
   RefreshCw,
@@ -18,6 +19,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Trash2,
   XCircle,
 } from 'lucide-react';
@@ -27,20 +29,24 @@ import type {
   AuditLogItem,
   BackfillChunk,
   BackfillJob,
+  CalibrationReport,
   DiffCluster,
   FieldDiff,
+  GenericShadowLog,
   OverviewData,
   ParityFlags,
+  ReconciliationReport,
   WebhookDelivery,
 } from './types';
 
-type Tab = 'cutover' | 'clusters' | 'backfill' | 'rules' | 'audit' | 'metrics';
+type Tab = 'cutover' | 'clusters' | 'backfill' | 'dualwrite' | 'rules' | 'audit' | 'metrics';
 
 const STAGES = [
   { id: 'shadow', label: 'Shadow', pct: '0% live' },
   { id: 'canary_5', label: 'Canary 5%', pct: 'sticky hash' },
   { id: 'canary_25', label: 'Canary 25%', pct: 'checksum gate' },
   { id: 'full_100', label: 'Full 100%', pct: '0 open clusters' },
+  { id: 'reverse_shadow', label: 'Reverse Shadow', pct: '95% Wilson CI' },
 ] as const;
 
 const PARITY_META: Array<{ key: keyof ParityFlags; title: string; desc: string }> = [
@@ -85,7 +91,20 @@ export default function App() {
   const [analytics, setAnalytics] = useState<AnalyticsSnapshot | null>(null);
   const [webhooks, setWebhooks] = useState<WebhookDelivery[]>([]);
   const [webhookTarget, setWebhookTarget] = useState('');
+  const [reconcile, setReconcile] = useState<ReconciliationReport | null>(null);
+  const [proxyLogs, setProxyLogs] = useState<GenericShadowLog[]>([]);
+  const [proxyMode, setProxyMode] = useState('builtin-demo');
+  const [calibration, setCalibration] = useState<CalibrationReport | null>(null);
   const [promText, setPromText] = useState('');
+
+  // Editable canary rings & preview draft
+  const [allowlistText, setAllowlistText] = useState('');
+  const [denylistText, setDenylistText] = useState('');
+  const [regionsText, setRegionsText] = useState('');
+  const [ringsInitialized, setRingsInitialized] = useState(false);
+  const [previewCid, setPreviewCid] = useState('cust-1001');
+  const [previewRegion, setPreviewRegion] = useState('US-EAST');
+  const [previewResult, setPreviewResult] = useState<{ engine: string; reason: string; bucket: number } | null>(null);
 
   // Editable rules draft
   const [ignorePathsText, setIgnorePathsText] = useState('$.computed_at, $.engine_version, $.request_id');
@@ -107,13 +126,15 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ov, cl, bf, aud, an, wh] = await Promise.all([
+      const [ov, cl, bf, aud, an, wh, dw, px] = await Promise.all([
         apiFetch<OverviewData>('/api/overview'),
         apiFetch<{ items: DiffCluster[] }>('/api/clusters'),
         apiFetch<{ total_historical_records: number; job: BackfillJob | null; chunks: BackfillChunk[] }>('/api/backfill'),
         apiFetch<{ items: AuditLogItem[] }>('/api/audit'),
         apiFetch<AnalyticsSnapshot>('/api/analytics'),
         apiFetch<{ items: WebhookDelivery[]; target_url?: string }>('/api/webhooks'),
+        apiFetch<ReconciliationReport>('/api/dualwrite/reconcile'),
+        apiFetch<{ items: GenericShadowLog[]; proxy_mode: string }>('/api/proxy/logs'),
       ]);
       setOverview(ov);
       setClusters(cl.items);
@@ -125,6 +146,16 @@ export default function App() {
       setAnalytics(an);
       setWebhooks(wh.items);
       setWebhookTarget(wh.target_url || 'internal://alert-sink');
+      setReconcile(dw);
+      setProxyLogs(px.items);
+      setProxyMode(px.proxy_mode);
+
+      if (!ringsInitialized) {
+        setAllowlistText((ov.state.canary_allowlist || []).join(', '));
+        setDenylistText((ov.state.canary_denylist || []).join(', '));
+        setRegionsText((ov.state.canary_regions || []).join(', '));
+        setRingsInitialized(true);
+      }
 
       if (!rulesInitialized) {
         setIgnorePathsText((ov.state.rules.ignore_paths || []).join(', '));
@@ -146,7 +177,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [flash, rulesInitialized]);
+  }, [flash, ringsInitialized, rulesInitialized]);
 
   useEffect(() => {
     void refreshAll();
@@ -332,6 +363,146 @@ export default function App() {
     }
   };
 
+  const saveRings = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiFetch('/api/cutover/rings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          canary_allowlist: allowlistText.split(',').map((s) => s.trim()).filter(Boolean),
+          canary_denylist: denylistText.split(',').map((s) => s.trim()).filter(Boolean),
+          canary_regions: regionsText.split(',').map((s) => s.trim()).filter(Boolean),
+        }),
+      });
+      flash('ok', 'Updated cohort canary allowlist, denylist, and region rings.');
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Failed to update rings');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const previewRoute = async () => {
+    try {
+      const res = await apiFetch<{ engine: string; reason: string; bucket: number }>(
+        `/api/cutover/route?customer_id=${encodeURIComponent(previewCid)}&region=${encodeURIComponent(previewRegion)}`
+      );
+      setPreviewResult(res);
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Route preview failed');
+    }
+  };
+
+  const simulateDualWrites = async (count: number) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ written: number; drifted: number }>('/api/dualwrite/simulate', {
+        method: 'POST',
+        body: JSON.stringify({ count, inject_faults: true }),
+      });
+      flash('ok', `Wrote ${res.written} dual-write ledger mutations (${res.drifted} fault-injected drift).`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Dual-write simulation failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const repairLedgers = async (direction: 'legacy_to_modern' | 'modern_to_legacy', keys?: string[]) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ result: { repaired: number; deleted: number } }>('/api/dualwrite/repair', {
+        method: 'POST',
+        body: JSON.stringify({ direction, keys: keys ?? [] }),
+      });
+      flash('ok', `Ledger repair (${direction}): updated ${res.result.repaired}, deleted ${res.result.deleted}.`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Repair failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetDualWrites = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiFetch('/api/dualwrite/reset', { method: 'POST' });
+      flash('ok', 'Cleared dual-write ledgers.');
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Reset failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runGenericProxyTest = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const r = await fetch('/proxy/v1/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Shadow-Ignore-Paths': '$.computed_at,$.engine_version' },
+        body: JSON.stringify({ order_id: `ord-${Math.floor(Math.random() * 9000) + 1000}` }),
+      });
+      const matched = r.headers.get('X-Shadow-Matched');
+      const diffs = r.headers.get('X-Shadow-Diff-Count');
+      flash('ok', `Proxied POST /proxy/v1/orders → HTTP ${r.status} (matched=${matched}, diffs=${diffs}).`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Proxy request failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runCalibration = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<CalibrationReport>('/api/calibration/run', {
+        method: 'POST',
+        body: JSON.stringify({ count: 16 }),
+      });
+      setCalibration(res);
+      flash('ok', `Diffy A/A scanned ${res.pairs_checked} pairs — found ${res.volatile_field_count} volatile path(s).`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Calibration failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const applyCalibration = async () => {
+    if (!calibration || busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ rules: { ignore_paths: string[]; unordered_array_paths: string[] } }>('/api/calibration/apply', {
+        method: 'POST',
+        body: JSON.stringify({
+          ignore_paths: calibration.suggested_ignore_paths,
+          unordered_paths: calibration.suggested_unordered_paths,
+        }),
+      });
+      setIgnorePathsText(res.rules.ignore_paths.join(', '));
+      setUnorderedText(res.rules.unordered_array_paths.join(', '));
+      flash('ok', 'Applied Diffy-discovered volatile rules.');
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Failed to apply calibration rules');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const saveRules = async () => {
     if (busy) return;
     setBusy(true);
@@ -496,6 +667,7 @@ export default function App() {
             ['cutover', 'Shadow Traffic & Cutover', GitCompareArrows],
             ['clusters', `Diff Clusters (${sum?.open_clusters ?? 0})`, AlertTriangle],
             ['backfill', 'Backfill & Checksums', Database],
+            ['dualwrite', `Dual-Write & Proxy (${reconcile?.drifted_rows.length ?? 0})`, Layers],
             ['rules', 'Equivalence Rules', Sliders],
             ['audit', `Audit Log (${audit.length})`, History],
             ['metrics', 'Metrics & Runbook', Activity],
@@ -524,19 +696,24 @@ export default function App() {
         <div className="space-y-5">
           {/* Cutover Stage Rail */}
           <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-semibold text-white">Canary Cutover Pipeline (Server-Enforced Safety Gates)</h2>
-                <p className="text-xs text-slate-400">
-                  Customers are bucketed consistently via FNV-1a hash on <span className="font-mono">customer_id</span>. Triple-SLA circuit breaker rolls back to legacy if errors &gt; {st.max_error_rate_pct.toFixed(1)}%, mismatches &gt; {st.max_mismatch_rate_pct.toFixed(1)}%, or p95 &gt; {st.max_p95_ratio.toFixed(1)}× baseline (&gt;50 ms).
+            <div className="mb-4 flex flex-col gap-2 lg:flex-row lg:items-start lg:justify-between">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-white">Canary Cutover Pipeline (Server-Enforced Safety Gates)</h2>
+                  <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[10px] text-cyan-300">
+                    Wilson 95% CI: {(overview?.wilson_95_upper_pct ?? 100).toFixed(2)}% (rec n≈{overview?.stat_recommended_n ?? 189})
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  Triple-SLA breaker rolls back if errors &gt; {st.max_error_rate_pct.toFixed(1)}%, mismatches &gt; {st.max_mismatch_rate_pct.toFixed(1)}%, or p95 &gt; {st.max_p95_ratio.toFixed(1)}× baseline (&gt;50 ms).
                 </p>
               </div>
-              <div className="flex flex-wrap gap-2">
+              <div className="flex shrink-0 flex-nowrap gap-2">
                 <button
                   type="button"
                   disabled={busy}
                   onClick={() => void resetTraffic()}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-300 hover:border-slate-500"
+                  className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-300 hover:border-slate-500"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   Clear Ledger
@@ -545,7 +722,7 @@ export default function App() {
                   type="button"
                   disabled={busy || st.stage === 'shadow'}
                   onClick={() => void rollbackStage()}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                  className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   Emergency Rollback
@@ -553,7 +730,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="grid gap-3 md:grid-cols-4">
+            <div className="grid gap-3 md:grid-cols-5">
               {STAGES.map((stage, idx) => {
                 const active = st.stage === stage.id;
                 const blockers = overview?.cutover_gate_blockers?.[stage.id] ?? [];
@@ -601,6 +778,55 @@ export default function App() {
                   </div>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Ring-Based Cohort Canaries */}
+          <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Ring-Based Cohort Canaries</h2>
+                <p className="text-[11px] text-slate-400">
+                  Precedence: Breaker → Shadow → Denylist (pinned legacy) → Allowlist (beta modern) → Full/Reverse → Region Ring → FNV-1a %.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void saveRings()}
+                className="cursor-pointer rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-60"
+              >
+                Save Rings
+              </button>
+            </div>
+            <div className="grid gap-3 md:grid-cols-4 text-xs">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">Allowlist (force modern)</span>
+                <input value={allowlistText} onChange={(e) => setAllowlistText(e.target.value)} placeholder="beta-1, internal-qa" className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-100" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">Denylist (pin legacy)</span>
+                <input value={denylistText} onChange={(e) => setDenylistText(e.target.value)} placeholder="vip-acme, gov-01" className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-100" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-400">Region Ring Filter</span>
+                <input value={regionsText} onChange={(e) => setRegionsText(e.target.value)} placeholder="US-EAST, CA-ON" className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-slate-100" />
+              </label>
+              <div className="space-y-1">
+                <span className="text-[11px] text-slate-400">Route Decision Preview</span>
+                <div className="flex gap-1.5">
+                  <input value={previewCid} onChange={(e) => setPreviewCid(e.target.value)} className="w-full min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-100" />
+                  <input value={previewRegion} onChange={(e) => setPreviewRegion(e.target.value)} className="w-20 shrink-0 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-100" />
+                  <button type="button" onClick={() => void previewRoute()} className="shrink-0 cursor-pointer rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] text-white hover:bg-slate-700">
+                    Test
+                  </button>
+                </div>
+                {previewResult && (
+                  <div className="font-mono text-[10px] text-cyan-300">
+                    → {previewResult.engine} ({previewResult.reason}, b={previewResult.bucket})
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1066,6 +1292,130 @@ export default function App() {
         </div>
       )}
 
+      {/* 3b. Dual-Write Reconciliation & Generic Shadow Proxy */}
+      {tab === 'dualwrite' && (
+        <div className="space-y-5">
+          <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Stateful Dual-Write &amp; Ledger Drift Reconciliation</h2>
+                <p className="text-xs text-slate-400">
+                  Compares <span className="font-mono">legacy_ledger</span> vs <span className="font-mono">modern_ledger</span> with idempotency keys and optimistic version fences.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" disabled={busy} onClick={() => void simulateDualWrites(20)} className="cursor-pointer rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-60">
+                  Simulate 20 Writes (Faults)
+                </button>
+                <button type="button" disabled={busy || !reconcile?.drifted_rows.length} onClick={() => void repairLedgers('legacy_to_modern')} className="cursor-pointer rounded-lg bg-emerald-500/20 px-3 py-1.5 text-xs font-medium text-emerald-200 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30 disabled:opacity-40">
+                  Repair → Modern
+                </button>
+                <button type="button" disabled={busy || !reconcile?.drifted_rows.length} onClick={() => void repairLedgers('modern_to_legacy')} className="cursor-pointer rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-40">
+                  Repair → Legacy
+                </button>
+                <button type="button" disabled={busy} onClick={() => void resetDualWrites()} className="cursor-pointer rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-300">
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            {reconcile && (
+              <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                <Kpi label="Legacy Rows" value={String(reconcile.total_legacy)} />
+                <Kpi label="Modern Rows" value={String(reconcile.total_modern)} />
+                <Kpi label="In Sync" value={String(reconcile.in_sync)} accent="text-emerald-300" />
+                <Kpi label="Missing M / L" value={`${reconcile.missing_in_modern} / ${reconcile.missing_in_legacy}`} accent={reconcile.missing_in_modern + reconcile.missing_in_legacy ? 'text-rose-300' : 'text-emerald-300'} />
+                <Kpi label="Value / Ver Skew" value={`${reconcile.value_mismatch} / ${reconcile.version_skew}`} accent={reconcile.value_mismatch + reconcile.version_skew ? 'text-amber-300' : 'text-emerald-300'} />
+                <Kpi label="Ledger $ Drift" value={fmtUSD(reconcile.total_drift_cents)} accent={reconcile.total_drift_cents ? 'text-amber-300' : 'text-emerald-300'} />
+              </div>
+            )}
+
+            <div className="overflow-x-auto rounded-xl border border-slate-800">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-950 text-[11px] text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2">Idempotency Key</th>
+                    <th className="px-3 py-2">Drift Kind</th>
+                    <th className="px-3 py-2 text-right">Legacy</th>
+                    <th className="px-3 py-2 text-right">Modern</th>
+                    <th className="px-3 py-2 text-right">Delta</th>
+                    <th className="px-3 py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80 font-mono text-[11px]">
+                  {(!reconcile || reconcile.drifted_rows.length === 0) && (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-6 text-center font-sans text-xs text-emerald-300">
+                        Ledgers are 100% reconciled (0 drifted rows).
+                      </td>
+                    </tr>
+                  )}
+                  {(reconcile?.drifted_rows ?? []).map((d) => (
+                    <tr key={d.idempotency_key}>
+                      <td className="px-3 py-2 text-white">{d.idempotency_key}</td>
+                      <td className="px-3 py-2 text-amber-300">{d.kind}</td>
+                      <td className="px-3 py-2 text-right text-slate-300">{d.legacy ? `${fmtUSD(d.legacy.amount_cents)} (v${d.legacy.version})` : 'MISSING'}</td>
+                      <td className="px-3 py-2 text-right text-slate-300">{d.modern ? `${fmtUSD(d.modern.amount_cents)} (v${d.modern.version})` : 'MISSING'}</td>
+                      <td className="px-3 py-2 text-right text-rose-300">{fmtUSD(d.drift_cents)}</td>
+                      <td className="px-3 py-2 text-right">
+                        <button type="button" disabled={busy} onClick={() => void repairLedgers('legacy_to_modern', [d.idempotency_key])} className="cursor-pointer rounded border border-emerald-500/35 px-2 py-0.5 text-[10px] text-emerald-300 hover:bg-emerald-500/15">
+                          Fix
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Generic HTTP Shadow Proxy (<span className="font-mono">/proxy/*</span>)</h2>
+                <p className="text-xs text-slate-400">
+                  Mode: <span className="font-mono text-cyan-300">{proxyMode}</span>. Uses exact-number generic JSON diffing + <span className="font-mono">X-Shadow-Ignore-Paths</span> header.
+                </p>
+              </div>
+              <button type="button" disabled={busy} onClick={() => void runGenericProxyTest()} className="cursor-pointer rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-60">
+                Test POST /proxy/v1/orders
+              </button>
+            </div>
+            <div className="overflow-x-auto rounded-xl border border-slate-800">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-950 text-[11px] text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2">Time</th>
+                    <th className="px-3 py-2">Endpoint</th>
+                    <th className="px-3 py-2">Statuses</th>
+                    <th className="px-3 py-2">Result</th>
+                    <th className="px-3 py-2 text-right">Latency (L / M)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80 font-mono text-[11px]">
+                  {proxyLogs.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="px-3 py-5 text-center font-sans text-xs text-slate-500">
+                        Click <strong>Test POST /proxy/v1/orders</strong> or curl <span className="font-mono">/proxy/*</span> to inspect generic REST diffs.
+                      </td>
+                    </tr>
+                  )}
+                  {proxyLogs.map((g) => (
+                    <tr key={g.id}>
+                      <td className="px-3 py-2 text-slate-400 whitespace-nowrap">{fmtTime(g.created_at)}</td>
+                      <td className="px-3 py-2 text-white">{g.method} {g.path}</td>
+                      <td className="px-3 py-2 text-slate-300">{g.status_legacy} / {g.status_modern}</td>
+                      <td className="px-3 py-2">{g.matched ? <span className="text-emerald-300">MATCH</span> : <span className="text-amber-300">{g.diff_count} diff(s)</span>}</td>
+                      <td className="px-3 py-2 text-right text-slate-400">{g.latency_legacy_ms.toFixed(2)} / {g.latency_modern_ms.toFixed(2)} ms</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 4. Equivalence Rules */}
       {tab === 'rules' && (
         <div className="max-w-3xl space-y-4 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-6">
@@ -1160,14 +1510,46 @@ export default function App() {
               <input type="checkbox" checked={nullEqEmpty} onChange={(e) => setNullEqEmpty(e.target.checked)} className="h-4 w-4 accent-cyan-400" />
             </label>
           </div>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void saveRules()}
-            className="cursor-pointer rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
-          >
-            Save Rules &amp; SLA
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void saveRules()}
+              className="cursor-pointer rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+            >
+              Save Rules &amp; SLA
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runCalibration()}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-60"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Run Diffy A/A Calibration
+            </button>
+          </div>
+          {calibration && (
+            <div className="rounded-xl border border-amber-500/35 bg-amber-500/5 p-4 text-xs space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-amber-200">
+                  Diffy Baseline Report ({calibration.pairs_checked} primary-vs-primary pairs)
+                </span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void applyCalibration()}
+                  className="cursor-pointer rounded bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-300"
+                >
+                  Apply Suggested Rules
+                </button>
+              </div>
+              <div className="font-mono text-[11px] text-slate-300">
+                <div>ignore_paths: {calibration.suggested_ignore_paths.join(', ') || 'none'}</div>
+                <div>unordered_array_paths: {calibration.suggested_unordered_paths.join(', ') || 'none'}</div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

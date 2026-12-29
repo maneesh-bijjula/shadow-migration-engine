@@ -26,5 +26,6 @@ A field-tested sequence for migrating live enterprise workloads off brittle lega
 3. **`canary_25 → full_100`:** Requires zero `open` mismatch clusters.
 4. **Automatic Triple-SLA Rollback:** If the sliding window breaches `max_error_rate_pct`, `max_mismatch_rate_pct`, or `max_p95_ratio` (with a `50 ms` floor to ignore sub-millisecond GC jitter), the circuit breaker atomically snaps traffic to `shadow` (`0%` Modern), records `circuit_breaker_trip` in the immutable audit ledger, and dispatches an HMAC-SHA256 signed alert webhook.
 
-## Phase 5 — Reverse Shadow & Decommission
-Keep Legacy shadowing in reverse at `full_100` for one full billing cycle (30 days) before turning off the legacy service.
+## Phase 5 — Reverse Shadow, Dual-Write Repair & Decommission
+1. Advance to **`reverse_shadow`** only after the **95% Wilson score confidence upper bound** falls below `max_mismatch_rate_pct` (e.g., `~189` clean transactions for `2.0%` SLA at `k = 0`).
+2. Keep Legacy shadowing in reverse at `100%` modern serving for one full billing cycle (30 days), repairing any state drift in the `modern_to_legacy` direction (`POST /api/dualwrite/repair`) so instant fallback stays lossless until legacy decommission.

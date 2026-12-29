@@ -216,4 +216,21 @@ func TestPostgresIntegration(t *testing.T) {
 	if bfResp.Job.Status != "completed" || bfResp.Job.ProcessedRows != 1000 {
 		t.Fatalf("postgres backfill failed: %+v", bfResp.Job)
 	}
+	// Verify v3 PostgreSQL tables & ring updates.
+	if rw := doJSON(t, h, http.MethodPut, "/api/cutover/rings", map[string]any{
+		"canary_allowlist": []string{"beta-pg"},
+		"canary_denylist":  []string{"vip-pg"},
+		"canary_regions":   []string{"US-EAST"},
+	}, nil); rw.Code != http.StatusOK {
+		t.Fatalf("postgres rings failed: %d %s", rw.Code, rw.Body.String())
+	}
+	if dw := doJSON(t, h, http.MethodPost, "/api/dualwrite/simulate", map[string]any{"count": 10, "inject_faults": true, "seed": 5}, nil); dw.Code != http.StatusOK {
+		t.Fatalf("postgres dualwrite simulate failed: %d %s", dw.Code, dw.Body.String())
+	}
+	if rp := doJSON(t, h, http.MethodPost, "/api/dualwrite/repair", map[string]any{"direction": "legacy_to_modern"}, nil); rp.Code != http.StatusOK {
+		t.Fatalf("postgres dualwrite repair failed: %d %s", rp.Code, rp.Body.String())
+	}
+	if px := doJSON(t, h, http.MethodPost, "/proxy/v1/orders", map[string]any{"order_id": "ord-pg"}, nil); px.Code != http.StatusOK {
+		t.Fatalf("postgres generic shadow proxy failed: %d %s", px.Code, px.Body.String())
+	}
 }

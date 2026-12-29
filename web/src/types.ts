@@ -17,8 +17,11 @@ export interface EquivalenceRules {
 }
 
 export interface MigrationState {
-  stage: 'shadow' | 'canary_5' | 'canary_25' | 'full_100' | string;
+  stage: 'shadow' | 'canary_5' | 'canary_25' | 'full_100' | 'reverse_shadow' | string;
   canary_pct: number;
+  canary_allowlist: string[];
+  canary_denylist: string[];
+  canary_regions: string[];
   sample_rate_pct: number;
   max_mismatch_rate_pct: number;
   max_error_rate_pct: number;
@@ -102,6 +105,8 @@ export interface OverviewData {
   summary: ShadowSummary;
   match_rate_pct: number;
   recent_mismatch_pct: number;
+  wilson_95_upper_pct: number;
+  stat_recommended_n: number;
   recent_executions: ShadowRecord[];
   backfill: BackfillJob | null;
   metrics_snapshot: {
@@ -195,4 +200,56 @@ export interface WebhookDelivery {
   attempts: number;
   last_error: string;
   created_at: string;
+}
+
+export interface LedgerRow {
+  idempotency_key: string;
+  customer_id: string;
+  amount_cents: number;
+  currency: string;
+  version: number;
+  status: string;
+  payload_hash: string;
+  updated_at: string;
+}
+
+export interface LedgerDriftRow {
+  idempotency_key: string;
+  kind: string;
+  drift_cents: number;
+  legacy?: LedgerRow;
+  modern?: LedgerRow;
+}
+
+export interface ReconciliationReport {
+  total_legacy: number;
+  total_modern: number;
+  in_sync: number;
+  missing_in_modern: number;
+  missing_in_legacy: number;
+  value_mismatch: number;
+  version_skew: number;
+  total_drift_cents: number;
+  drifted_rows: LedgerDriftRow[];
+}
+
+export interface GenericShadowLog {
+  id: string;
+  method: string;
+  path: string;
+  status_legacy: number;
+  status_modern: number;
+  matched: boolean;
+  diff_count: number;
+  diffs_json: string;
+  latency_legacy_ms: number;
+  latency_modern_ms: number;
+  created_at: string;
+}
+
+export interface CalibrationReport {
+  pairs_checked: number;
+  suggested_ignore_paths: string[];
+  suggested_unordered_paths: string[];
+  volatile_field_count: number;
 }

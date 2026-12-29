@@ -18,6 +18,7 @@ import (
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/backfill"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/config"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/diff"
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/dualwrite"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/engines"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/metrics"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/notify"
@@ -27,25 +28,27 @@ import (
 )
 
 type Server struct {
-	cfg      config.Config
-	store    *store.Store
-	router   *proxy.Router
-	backfill *backfill.Worker
-	metrics  *metrics.Registry
-	notifier *notify.Dispatcher
-	logger   *slog.Logger
-	handler  http.Handler
-	batchSeq atomic.Int64
+	cfg        config.Config
+	store      *store.Store
+	router     *proxy.Router
+	backfill   *backfill.Worker
+	reconciler *dualwrite.Reconciler
+	metrics    *metrics.Registry
+	notifier   *notify.Dispatcher
+	logger     *slog.Logger
+	handler    http.Handler
+	batchSeq   atomic.Int64
 }
 
 func New(cfg config.Config, st *store.Store, router *proxy.Router, bf *backfill.Worker, reg *metrics.Registry, logger *slog.Logger) *Server {
 	s := &Server{
-		cfg:      cfg,
-		store:    st,
-		router:   router,
-		backfill: bf,
-		metrics:  reg,
-		logger:   logger,
+		cfg:        cfg,
+		store:      st,
+		router:     router,
+		backfill:   bf,
+		reconciler: dualwrite.NewReconciler(st),
+		metrics:    reg,
+		logger:     logger,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -76,6 +79,8 @@ func New(cfg config.Config, st *store.Store, router *proxy.Router, bf *backfill.
 
 	mux.HandleFunc("GET /api/audit", s.handleAudit)
 	mux.HandleFunc("GET /api/export/audit.csv", s.handleAuditCSV)
+
+	s.registerV3Routes(mux)
 
 	webDist := findWebDist()
 	if webDist != "" {
@@ -194,7 +199,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":      "ok",
-		"version":     "2.0.0",
+		"version":     "3.0.0",
 		"db_dialect":  s.store.Dialect(),
 		"proxy_mode":  mode,
 		"admin_gated": s.cfg.AdminAPIKey != "",
@@ -265,36 +270,45 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		recentMismatchRate = (float64(sum.RecentMismatched) / float64(sum.RecentTotal)) * 100.0
 	}
 
+	wilsonUpper := store.WilsonUpperBoundPct(sum.MismatchedCount, sum.TotalExecutions)
+	recommendedN := store.RecommendedCleanSampleSize(st.MaxMismatchRatePct)
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"state":                st,
-		"db_dialect":           s.store.Dialect(),
-		"summary":              sum,
-		"match_rate_pct":       matchRate,
-		"recent_mismatch_pct":  recentMismatchRate,
-		"recent_executions":    recent,
-		"backfill":             job,
-		"metrics_snapshot":     s.metrics.Snapshot(),
+		"state":                 st,
+		"db_dialect":            s.store.Dialect(),
+		"summary":               sum,
+		"match_rate_pct":        matchRate,
+		"recent_mismatch_pct":   recentMismatchRate,
+		"wilson_95_upper_pct":   wilsonUpper,
+		"stat_recommended_n":    recommendedN,
+		"recent_executions":     recent,
+		"backfill":              job,
+		"metrics_snapshot":      s.metrics.Snapshot(),
 		"cutover_gate_blockers": evaluateGateBlockers(st, sum, job),
 	})
 }
 
 func evaluateGateBlockers(st store.MigrationState, sum store.ShadowSummary, job *store.BackfillJob) map[string][]string {
 	blockers := map[string][]string{
-		store.StageCanary5:  {},
-		store.StageCanary25: {},
-		store.StageFull100:  {},
+		store.StageCanary5:       {},
+		store.StageCanary25:      {},
+		store.StageFull100:       {},
+		store.StageReverseShadow: {},
 	}
 	recentPct := 0.0
 	if sum.RecentTotal > 0 {
 		recentPct = (float64(sum.RecentMismatched) / float64(sum.RecentTotal)) * 100.0
 	}
 	bfOK := job != nil && job.Status == "completed" && job.LegacySumCents == job.ModernSumCents && job.LegacySHA256 == job.ModernSHA256
+	wilsonUpper := store.WilsonUpperBoundPct(sum.MismatchedCount, sum.TotalExecutions)
+	recN := store.RecommendedCleanSampleSize(st.MaxMismatchRatePct)
 
 	if st.BreakerTripped {
 		msg := "Circuit breaker is tripped — clear breaker before advancing."
 		blockers[store.StageCanary5] = append(blockers[store.StageCanary5], msg)
 		blockers[store.StageCanary25] = append(blockers[store.StageCanary25], msg)
 		blockers[store.StageFull100] = append(blockers[store.StageFull100], msg)
+		blockers[store.StageReverseShadow] = append(blockers[store.StageReverseShadow], msg)
 	}
 	if sum.TotalExecutions < 20 {
 		blockers[store.StageCanary5] = append(blockers[store.StageCanary5], fmt.Sprintf("Need at least 20 shadow executions (have %d).", sum.TotalExecutions))
@@ -304,14 +318,22 @@ func evaluateGateBlockers(st store.MigrationState, sum store.ShadowSummary, job 
 		blockers[store.StageCanary5] = append(blockers[store.StageCanary5], msg)
 		blockers[store.StageCanary25] = append(blockers[store.StageCanary25], msg)
 		blockers[store.StageFull100] = append(blockers[store.StageFull100], msg)
+		blockers[store.StageReverseShadow] = append(blockers[store.StageReverseShadow], msg)
 	}
 	if !bfOK {
 		msg := "Historical backfill checksum must complete with 0 drift (legacy == modern)."
 		blockers[store.StageCanary25] = append(blockers[store.StageCanary25], msg)
 		blockers[store.StageFull100] = append(blockers[store.StageFull100], msg)
+		blockers[store.StageReverseShadow] = append(blockers[store.StageReverseShadow], msg)
 	}
 	if sum.OpenClusters > 0 {
-		blockers[store.StageFull100] = append(blockers[store.StageFull100], fmt.Sprintf("%d open mismatch cluster(s) must be fixed or accepted.", sum.OpenClusters))
+		msg := fmt.Sprintf("%d open mismatch cluster(s) must be fixed or accepted.", sum.OpenClusters)
+		blockers[store.StageFull100] = append(blockers[store.StageFull100], msg)
+		blockers[store.StageReverseShadow] = append(blockers[store.StageReverseShadow], msg)
+	}
+	if wilsonUpper > st.MaxMismatchRatePct {
+		blockers[store.StageReverseShadow] = append(blockers[store.StageReverseShadow],
+			fmt.Sprintf("Wilson 95%% CI upper bound %.2f%% exceeds %.1f%% SLA (need ~%d clean txns).", wilsonUpper, st.MaxMismatchRatePct, recN))
 	}
 	return blockers
 }
@@ -608,8 +630,8 @@ func (s *Server) handleCutoverAdvance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := body.TargetStage
-	if target != store.StageCanary5 && target != store.StageCanary25 && target != store.StageFull100 {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "target_stage must be canary_5, canary_25, or full_100"})
+	if target != store.StageCanary5 && target != store.StageCanary25 && target != store.StageFull100 && target != store.StageReverseShadow {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "target_stage must be canary_5, canary_25, full_100, or reverse_shadow"})
 		return
 	}
 	var prev string

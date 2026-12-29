@@ -12,6 +12,8 @@ type Config struct {
 	DataDir           string
 	LegacyUpstreamURL string
 	ModernUpstreamURL string
+	GenericLegacyURL  string
+	GenericModernURL  string
 	AdminAPIKey       string
 	AllowedOrigins    []string
 	ShadowWorkers     int
@@ -30,6 +32,8 @@ func Load() Config {
 		DataDir:            getString("DATA_DIR", "./data"),
 		LegacyUpstreamURL:  strings.TrimRight(strings.TrimSpace(os.Getenv("LEGACY_UPSTREAM_URL")), "/"),
 		ModernUpstreamURL:  strings.TrimRight(strings.TrimSpace(os.Getenv("MODERN_UPSTREAM_URL")), "/"),
+		GenericLegacyURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("GENERIC_LEGACY_URL")), "/"),
+		GenericModernURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("GENERIC_MODERN_URL")), "/"),
 		AdminAPIKey:        strings.TrimSpace(os.Getenv("ADMIN_API_KEY")),
 		AllowedOrigins:     splitCSV(os.Getenv("ALLOWED_ORIGINS")),
 		ShadowWorkers:      getInt("SHADOW_WORKERS", 8),

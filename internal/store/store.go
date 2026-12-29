@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	StageShadow   = "shadow"
-	StageCanary5  = "canary_5"
-	StageCanary25 = "canary_25"
-	StageFull100  = "full_100"
+	StageShadow        = "shadow"
+	StageCanary5       = "canary_5"
+	StageCanary25      = "canary_25"
+	StageFull100       = "full_100"
+	StageReverseShadow = "reverse_shadow"
 )
 
 func StageCanaryPct(stage string) int {
@@ -35,7 +36,7 @@ func StageCanaryPct(stage string) int {
 		return 5
 	case StageCanary25:
 		return 25
-	case StageFull100:
+	case StageFull100, StageReverseShadow:
 		return 100
 	default:
 		return 0
@@ -45,6 +46,9 @@ func StageCanaryPct(stage string) int {
 type MigrationState struct {
 	Stage              string                `json:"stage"`
 	CanaryPct          int                   `json:"canary_pct"`
+	CanaryAllowlist    []string              `json:"canary_allowlist"`
+	CanaryDenylist     []string              `json:"canary_denylist"`
+	CanaryRegions      []string              `json:"canary_regions"`
 	SampleRatePct      int                   `json:"sample_rate_pct"`
 	MaxMismatchRatePct float64               `json:"max_mismatch_rate_pct"`
 	MaxErrorRatePct    float64               `json:"max_error_rate_pct"`
@@ -348,15 +352,17 @@ func (s *Store) seedDefaults(ctx context.Context) error {
 func (s *Store) GetState(ctx context.Context) (MigrationState, error) {
 	var st MigrationState
 	var tripped int
-	var flagsRaw, rulesRaw string
+	var flagsRaw, rulesRaw, allowRaw, denyRaw, regionsRaw string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT stage, canary_pct, sample_rate_pct, max_mismatch_rate_pct,
 		       max_error_rate_pct, max_p95_ratio,
+		       canary_allowlist_json, canary_denylist_json, canary_regions_json,
 		       breaker_window, breaker_tripped, breaker_reason, parity_flags_json, rules_json, updated_at
 		FROM migration_state WHERE id = 1
 	`).Scan(
 		&st.Stage, &st.CanaryPct, &st.SampleRatePct, &st.MaxMismatchRatePct,
 		&st.MaxErrorRatePct, &st.MaxP95Ratio,
+		&allowRaw, &denyRaw, &regionsRaw,
 		&st.BreakerWindow, &tripped, &st.BreakerReason, &flagsRaw, &rulesRaw, &st.UpdatedAt,
 	)
 	if err != nil {
@@ -365,6 +371,18 @@ func (s *Store) GetState(ctx context.Context) (MigrationState, error) {
 	st.BreakerTripped = tripped != 0
 	_ = json.Unmarshal([]byte(flagsRaw), &st.ParityFlags)
 	_ = json.Unmarshal([]byte(rulesRaw), &st.Rules)
+	_ = json.Unmarshal([]byte(allowRaw), &st.CanaryAllowlist)
+	_ = json.Unmarshal([]byte(denyRaw), &st.CanaryDenylist)
+	_ = json.Unmarshal([]byte(regionsRaw), &st.CanaryRegions)
+	if st.CanaryAllowlist == nil {
+		st.CanaryAllowlist = []string{}
+	}
+	if st.CanaryDenylist == nil {
+		st.CanaryDenylist = []string{}
+	}
+	if st.CanaryRegions == nil {
+		st.CanaryRegions = []string{}
+	}
 	return st, nil
 }
 
@@ -380,6 +398,9 @@ func (s *Store) updateStateLocked(ctx context.Context, st MigrationState) error 
 
 	flagsJSON, _ := json.Marshal(st.ParityFlags)
 	rulesJSON, _ := json.Marshal(st.Rules)
+	allowJSON, _ := json.Marshal(NormalizeList(st.CanaryAllowlist))
+	denyJSON, _ := json.Marshal(NormalizeList(st.CanaryDenylist))
+	regionsJSON, _ := json.Marshal(NormalizeList(st.CanaryRegions))
 	tripped := 0
 	if st.BreakerTripped {
 		tripped = 1
@@ -389,11 +410,13 @@ func (s *Store) updateStateLocked(ctx context.Context, st MigrationState) error 
 		UPDATE migration_state SET
 			stage = ?, canary_pct = ?, sample_rate_pct = ?, max_mismatch_rate_pct = ?,
 			max_error_rate_pct = ?, max_p95_ratio = ?,
+			canary_allowlist_json = ?, canary_denylist_json = ?, canary_regions_json = ?,
 			breaker_window = ?, breaker_tripped = ?, breaker_reason = ?,
 			parity_flags_json = ?, rules_json = ?, updated_at = ?
 		WHERE id = 1
 	`), st.Stage, st.CanaryPct, st.SampleRatePct, st.MaxMismatchRatePct,
 		st.MaxErrorRatePct, st.MaxP95Ratio,
+		string(allowJSON), string(denyJSON), string(regionsJSON),
 		st.BreakerWindow, tripped, st.BreakerReason, string(flagsJSON), string(rulesJSON), now)
 	return err
 }
@@ -1053,6 +1076,46 @@ func utcNow() string {
 // Percentile returns the nearest-rank percentile p in [0, 100] without mutating vals.
 func Percentile(vals []float64, p float64) float64 {
 	return pctFloat(vals, p)
+}
+
+// WilsonUpperBoundPct returns the one-sided 95% Wilson score confidence upper bound (in %)
+// for k failures in n trials (z = 1.959964). Returns 100 when n <= 0.
+func WilsonUpperBoundPct(failures, total int64) float64 {
+	if total <= 0 {
+		return 100.0
+	}
+	if failures < 0 {
+		failures = 0
+	}
+	if failures > total {
+		failures = total
+	}
+	const z = 1.959963984540054
+	z2 := z * z
+	n := float64(total)
+	p := float64(failures) / n
+	denom := 1.0 + z2/n
+	center := p + z2/(2.0*n)
+	margin := z * math.Sqrt((p*(1.0-p)+z2/(4.0*n))/n)
+	upper := (center + margin) / denom
+	if upper > 1.0 {
+		upper = 1.0
+	}
+	return round2(upper * 100.0)
+}
+
+// RecommendedCleanSampleSize computes the minimum clean transactions (k=0) needed for the
+// 95% Wilson upper bound to fall strictly below slaPct%.
+func RecommendedCleanSampleSize(slaPct float64) int {
+	if slaPct <= 0 {
+		return 10000
+	}
+	p := slaPct / 100.0
+	if p >= 1 {
+		return 1
+	}
+	const z2 = 1.959963984540054 * 1.959963984540054
+	return int(math.Ceil(z2 * (1.0 - p) / p))
 }
 
 func NewID(prefix string) string { return newID(prefix) }
