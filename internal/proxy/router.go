@@ -1,0 +1,360 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"log/slog"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/config"
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/diff"
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/engines"
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/metrics"
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/store"
+)
+
+type shadowTask struct {
+	req          engines.QuoteRequest
+	primaryEng   string
+	primaryResp  engines.QuoteResponse
+	primaryLatMS float64
+	state        store.MigrationState
+}
+
+type Router struct {
+	cfg        config.Config
+	store      *store.Store
+	metrics    *metrics.Registry
+	httpClient *http.Client
+	shadowCh   chan shadowTask
+	wg         sync.WaitGroup
+	ctx        context.Context
+	cancel     context.CancelFunc
+	closed     atomic.Bool
+	breakerMu  sync.Mutex
+	logger     *slog.Logger
+	sampleSeq  atomic.Uint64
+}
+
+func NewRouter(cfg config.Config, st *store.Store, reg *metrics.Registry, logger *slog.Logger) *Router {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &Router{
+		cfg:     cfg,
+		store:   st,
+		metrics: reg,
+		httpClient: &http.Client{
+			Timeout: time.Duration(cfg.UpstreamTimeoutMS) * time.Millisecond,
+		},
+		shadowCh: make(chan shadowTask, cfg.ShadowQueueSize),
+		ctx:      ctx,
+		cancel:   cancel,
+		logger:   logger,
+	}
+	for i := 0; i < cfg.ShadowWorkers; i++ {
+		r.wg.Add(1)
+		go r.workerLoop()
+	}
+	return r
+}
+
+// Shutdown drains queued shadow comparisons up to ctx deadline without blocking forever.
+func (r *Router) Shutdown(ctx context.Context) {
+	if !r.closed.CompareAndSwap(false, true) {
+		return
+	}
+	close(r.shadowCh)
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		r.cancel()
+	}
+}
+
+func (r *Router) workerLoop() {
+	defer r.wg.Done()
+	for task := range r.shadowCh {
+		r.metrics.SetQueueDepth(int64(len(r.shadowCh)))
+		tCtx, cancel := context.WithTimeout(r.ctx, time.Duration(r.cfg.ShadowTimeoutMS)*time.Millisecond)
+		r.compareAndRecord(tCtx, task)
+		cancel()
+		r.metrics.RecordShadowCompleted()
+	}
+	r.metrics.SetQueueDepth(0)
+}
+
+// BucketForCustomer maps customer_id deterministically into [0, 99] via FNV-1a consistent hashing
+// so sticky customers stay pinned to the same engine throughout a canary ramp.
+func BucketForCustomer(customerID string) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(customerID))
+	return int(h.Sum32() % 100)
+}
+
+// HandleQuote serves the primary response immediately while teeing the shadow engine
+// asynchronously via a bounded worker pool (dropping safely under backpressure).
+func (r *Router) HandleQuote(ctx context.Context, req engines.QuoteRequest) (engines.QuoteResponse, string, error) {
+	t0 := time.Now()
+	if req.RequestID == "" {
+		req.RequestID = store.NewID("req")
+	}
+	if req.Timestamp.IsZero() {
+		req.Timestamp = time.Now().UTC()
+	}
+	if req.Currency == "" {
+		req.Currency = "USD"
+	}
+	if req.FXRateMicros <= 0 {
+		req.FXRateMicros = 1_000_000
+	}
+
+	st, err := r.store.GetState(ctx)
+	if err != nil {
+		return engines.QuoteResponse{}, "", err
+	}
+
+	serveModern := false
+	if !st.BreakerTripped {
+		switch st.Stage {
+		case store.StageFull100:
+			serveModern = true
+		case store.StageCanary5, store.StageCanary25:
+			serveModern = BucketForCustomer(req.CustomerID) < st.CanaryPct
+		}
+	}
+
+	primaryEng := "legacy"
+	var primaryResp engines.QuoteResponse
+	if serveModern {
+		primaryEng = "modern"
+		primaryResp, err = r.callModern(ctx, req, st.ParityFlags)
+	} else {
+		primaryResp, err = r.callLegacy(ctx, req)
+	}
+	if err != nil {
+		return engines.QuoteResponse{}, primaryEng, err
+	}
+	elapsed := time.Since(t0)
+	r.metrics.ObserveProxy(primaryEng, elapsed.Seconds())
+
+	// Respect configured shadow sampling rate.
+	if st.SampleRatePct > 0 && !r.closed.Load() {
+		seq := r.sampleSeq.Add(1)
+		if st.SampleRatePct >= 100 || int(seq%100) < st.SampleRatePct {
+			task := shadowTask{
+				req:          req,
+				primaryEng:   primaryEng,
+				primaryResp:  primaryResp,
+				primaryLatMS: float64(elapsed.Microseconds()) / 1000.0,
+				state:        st,
+			}
+			select {
+			case r.shadowCh <- task:
+				r.metrics.RecordShadowEnqueued()
+				r.metrics.SetQueueDepth(int64(len(r.shadowCh)))
+			default:
+				// Never block primary traffic on slow shadow pipeline.
+				r.metrics.RecordShadowDropped()
+			}
+		}
+	}
+
+	return primaryResp, primaryEng, nil
+}
+
+// ExecuteBatchSync runs deterministic shadow comparisons synchronously for operator simulations
+// and tests so the caller sees finalized cluster & breaker outcomes immediately.
+func (r *Router) ExecuteBatchSync(ctx context.Context, reqs []engines.QuoteRequest) (map[string]any, error) {
+	matched := 0
+	mismatched := 0
+	servedLegacy := 0
+	servedModern := 0
+	trippedNow := false
+
+	for _, req := range reqs {
+		t0 := time.Now()
+		st, err := r.store.GetState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		serveModern := !st.BreakerTripped && (st.Stage == store.StageFull100 || (st.CanaryPct > 0 && BucketForCustomer(req.CustomerID) < st.CanaryPct))
+		primaryEng := "legacy"
+		var primaryResp engines.QuoteResponse
+		if serveModern {
+			primaryEng = "modern"
+			servedModern++
+			primaryResp, err = r.callModern(ctx, req, st.ParityFlags)
+		} else {
+			servedLegacy++
+			primaryResp, err = r.callLegacy(ctx, req)
+		}
+		if err != nil {
+			return nil, err
+		}
+		elapsed := time.Since(t0)
+		r.metrics.ObserveProxy(primaryEng, elapsed.Seconds())
+
+		ok, tripped := r.compareAndRecord(ctx, shadowTask{
+			req:          req,
+			primaryEng:   primaryEng,
+			primaryResp:  primaryResp,
+			primaryLatMS: float64(elapsed.Microseconds()) / 1000.0,
+			state:        st,
+		})
+		if ok {
+			matched++
+		} else {
+			mismatched++
+		}
+		if tripped {
+			trippedNow = true
+		}
+	}
+
+	return map[string]any{
+		"executed":      len(reqs),
+		"matched":       matched,
+		"mismatched":    mismatched,
+		"served_legacy": servedLegacy,
+		"served_modern": servedModern,
+		"breaker_fired": trippedNow,
+	}, nil
+}
+
+func (r *Router) compareAndRecord(ctx context.Context, task shadowTask) (bool, bool) {
+	var legacyResp, modernResp engines.QuoteResponse
+	var err error
+
+	if task.primaryEng == "legacy" {
+		legacyResp = task.primaryResp
+		modernResp, err = r.callModern(ctx, task.req, task.state.ParityFlags)
+	} else {
+		modernResp = task.primaryResp
+		legacyResp, err = r.callLegacy(ctx, task.req)
+	}
+	if err != nil {
+		if r.logger != nil {
+			r.logger.Warn("shadow_call_failed", "request_id", task.req.RequestID, "error", err.Error())
+		}
+		return false, false
+	}
+
+	cmp := diff.CompareResponses(legacyResp, modernResp, task.state.Rules)
+	r.metrics.RecordDiff(cmp.Matched, cmp.Category)
+
+	redacted := diff.RedactRequest(task.req)
+	rec := store.ShadowRecord{
+		RequestID:        task.req.RequestID,
+		CustomerID:       task.req.CustomerID,
+		ServedEngine:     task.primaryEng,
+		Matched:          cmp.Matched,
+		ClusterSignature: cmp.ClusterSignature,
+		Category:         cmp.Category,
+		DollarDriftCents: cmp.DollarDriftCents,
+		LegacyTotalCents: legacyResp.TotalCents,
+		ModernTotalCents: modernResp.TotalCents,
+		LegacyUSDCents:   legacyResp.SettledUSDCents,
+		ModernUSDCents:   modernResp.SettledUSDCents,
+		LatencyMS:        task.primaryLatMS,
+	}
+	if err := r.store.RecordShadowOutcome(ctx, rec, cmp, redacted, legacyResp, modernResp); err != nil {
+		if r.logger != nil {
+			r.logger.Warn("shadow_record_failed", "request_id", task.req.RequestID, "error", err.Error())
+		}
+		return cmp.Matched, false
+	}
+
+	tripped := false
+	if !cmp.Matched && task.state.Stage != store.StageShadow {
+		tripped = r.evaluateCircuitBreaker(ctx)
+	}
+	return cmp.Matched, tripped
+}
+
+func (r *Router) evaluateCircuitBreaker(ctx context.Context) bool {
+	r.breakerMu.Lock()
+	defer r.breakerMu.Unlock()
+
+	st, err := r.store.GetState(ctx)
+	if err != nil || st.Stage == store.StageShadow || st.BreakerTripped {
+		return false
+	}
+	win := st.BreakerWindow
+	if win < 5 {
+		win = 5
+	}
+	sum, err := r.store.GetShadowSummary(ctx, win)
+	if err != nil || sum.RecentTotal < int64(win) {
+		return false
+	}
+	rate := (float64(sum.RecentMismatched) / float64(sum.RecentTotal)) * 100.0
+	if rate <= st.MaxMismatchRatePct {
+		return false
+	}
+
+	prevStage := st.Stage
+	reason := fmt.Sprintf("Auto-rollback tripped: %.1f%% mismatch rate over last %d requests exceeded %.1f%% SLA.", rate, sum.RecentTotal, st.MaxMismatchRatePct)
+	st.Stage = store.StageShadow
+	st.CanaryPct = 0
+	st.BreakerTripped = true
+	st.BreakerReason = reason
+	if err := r.store.UpdateState(ctx, st); err != nil {
+		return false
+	}
+	_ = r.store.AppendAudit(ctx, "circuit_breaker_trip", "circuit-breaker", prevStage, store.StageShadow, reason)
+	r.metrics.RecordBreakerTrip()
+	if r.logger != nil {
+		r.logger.Error("circuit_breaker_tripped", "from_stage", prevStage, "mismatch_pct", rate, "window", sum.RecentTotal)
+	}
+	return true
+}
+
+func (r *Router) callLegacy(ctx context.Context, req engines.QuoteRequest) (engines.QuoteResponse, error) {
+	if r.cfg.LegacyUpstreamURL != "" {
+		return r.postUpstream(ctx, r.cfg.LegacyUpstreamURL+"/v1/billing/quote", req)
+	}
+	return engines.EvaluateLegacy(req), nil
+}
+
+func (r *Router) callModern(ctx context.Context, req engines.QuoteRequest, flags engines.ParityFlags) (engines.QuoteResponse, error) {
+	if r.cfg.ModernUpstreamURL != "" {
+		return r.postUpstream(ctx, r.cfg.ModernUpstreamURL+"/v1/billing/quote", req)
+	}
+	return engines.EvaluateModern(req, flags), nil
+}
+
+func (r *Router) postUpstream(ctx context.Context, url string, req engines.QuoteRequest) (engines.QuoteResponse, error) {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return engines.QuoteResponse{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		return engines.QuoteResponse{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("X-Request-Id", req.RequestID)
+	resp, err := r.httpClient.Do(httpReq)
+	if err != nil {
+		return engines.QuoteResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return engines.QuoteResponse{}, fmt.Errorf("upstream %s returned HTTP %d", url, resp.StatusCode)
+	}
+	var out engines.QuoteResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return engines.QuoteResponse{}, err
+	}
+	return out, nil
+}

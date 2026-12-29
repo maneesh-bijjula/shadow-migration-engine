@@ -1,0 +1,147 @@
+export interface ParityFlags {
+  match_round_half_up: boolean;
+  match_utc_cutoff: boolean;
+  match_null_discount_code: boolean;
+  match_compound_discount: boolean;
+  match_fx_truncation: boolean;
+  match_line_tax_rounding: boolean;
+  inject_v2_regression: boolean;
+}
+
+export interface EquivalenceRules {
+  ignore_paths: string[];
+  numeric_tolerance_cents: number;
+  treat_null_equal_empty: boolean;
+  unordered_array_paths: string[];
+}
+
+export interface MigrationState {
+  stage: 'shadow' | 'canary_5' | 'canary_25' | 'full_100' | string;
+  canary_pct: number;
+  sample_rate_pct: number;
+  max_mismatch_rate_pct: number;
+  breaker_window: number;
+  breaker_tripped: boolean;
+  breaker_reason: string;
+  parity_flags: ParityFlags;
+  rules: EquivalenceRules;
+  updated_at: string;
+}
+
+export interface ShadowSummary {
+  total_executions: number;
+  matched_count: number;
+  mismatched_count: number;
+  served_legacy: number;
+  served_modern: number;
+  total_drift_cents: number;
+  open_clusters: number;
+  recent_total: number;
+  recent_mismatched: number;
+}
+
+export interface ShadowRecord {
+  id: string;
+  request_id: string;
+  customer_id: string;
+  served_engine: string;
+  matched: boolean;
+  cluster_signature: string;
+  category: string;
+  dollar_drift_cents: number;
+  legacy_total_cents: number;
+  modern_total_cents: number;
+  legacy_usd_cents: number;
+  modern_usd_cents: number;
+  latency_ms: number;
+  created_at: string;
+}
+
+export interface BackfillJob {
+  id: string;
+  status: 'idle' | 'running' | 'paused' | 'completed' | 'failed_checksum' | string;
+  total_rows: number;
+  processed_rows: number;
+  matched_rows: number;
+  mismatched_rows: number;
+  cursor_seq: number;
+  chunk_size: number;
+  legacy_sum_cents: number;
+  modern_sum_cents: number;
+  legacy_sha256: string;
+  modern_sha256: string;
+  duration_ms: number;
+  updated_at: string;
+}
+
+export interface BackfillChunk {
+  job_id: string;
+  chunk_index: number;
+  start_seq: number;
+  end_seq: number;
+  row_count: number;
+  mismatch_count: number;
+  legacy_sum_cents: number;
+  modern_sum_cents: number;
+  legacy_checksum: string;
+  modern_checksum: string;
+  status: 'match' | 'drift' | string;
+  created_at: string;
+}
+
+export interface OverviewData {
+  state: MigrationState;
+  db_dialect: string;
+  summary: ShadowSummary;
+  match_rate_pct: number;
+  recent_mismatch_pct: number;
+  recent_executions: ShadowRecord[];
+  backfill: BackfillJob | null;
+  metrics_snapshot: {
+    proxy_served: Record<string, number>;
+    avg_proxy_ms: number;
+    shadow_enqueued: number;
+    shadow_completed: number;
+    shadow_dropped: number;
+    shadow_matched: number;
+    shadow_mismatched: number;
+    shadow_queue_depth: number;
+    mismatch_by_cat: Record<string, number>;
+    breaker_trips: number;
+    backfill_rows: number;
+  };
+  cutover_gate_blockers: Record<string, string[]>;
+}
+
+export interface FieldDiff {
+  path: string;
+  legacy: unknown;
+  modern: unknown;
+  kind: string;
+  delta_num?: number;
+}
+
+export interface DiffCluster {
+  signature: string;
+  category: string;
+  label: string;
+  status: 'open' | 'accepted' | 'fixed' | string;
+  occurrence_count: number;
+  total_drift_cents: number;
+  sample_req_json: string;
+  sample_legacy_json: string;
+  sample_modern_json: string;
+  sample_diffs_json: string;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface AuditLogItem {
+  id: string;
+  event_type: string;
+  actor: string;
+  from_state: string;
+  to_state: string;
+  note: string;
+  created_at: string;
+}

@@ -1,0 +1,155 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+type migration struct {
+	version    int
+	name       string
+	statements []string
+}
+
+var migrations = []migration{
+	{
+		version: 1,
+		name:    "initial_migration_control_plane",
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS migration_state (
+				id INTEGER PRIMARY KEY,
+				stage TEXT NOT NULL,
+				canary_pct INTEGER NOT NULL DEFAULT 0,
+				sample_rate_pct INTEGER NOT NULL DEFAULT 100,
+				max_mismatch_rate_pct DOUBLE PRECISION NOT NULL DEFAULT 2.0,
+				breaker_window INTEGER NOT NULL DEFAULT 20,
+				breaker_tripped INTEGER NOT NULL DEFAULT 0,
+				breaker_reason TEXT NOT NULL DEFAULT '',
+				parity_flags_json TEXT NOT NULL,
+				rules_json TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS diff_clusters (
+				signature TEXT PRIMARY KEY,
+				category TEXT NOT NULL,
+				label TEXT NOT NULL,
+				status TEXT NOT NULL DEFAULT 'open',
+				occurrence_count BIGINT NOT NULL DEFAULT 0,
+				total_drift_cents BIGINT NOT NULL DEFAULT 0,
+				sample_req_json TEXT NOT NULL,
+				sample_legacy_json TEXT NOT NULL,
+				sample_modern_json TEXT NOT NULL,
+				sample_diffs_json TEXT NOT NULL,
+				first_seen_at TEXT NOT NULL,
+				last_seen_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS shadow_diffs (
+				id TEXT PRIMARY KEY,
+				request_id TEXT NOT NULL,
+				customer_id TEXT NOT NULL,
+				served_engine TEXT NOT NULL,
+				matched INTEGER NOT NULL,
+				cluster_signature TEXT NOT NULL DEFAULT '',
+				category TEXT NOT NULL DEFAULT '',
+				dollar_drift_cents BIGINT NOT NULL DEFAULT 0,
+				legacy_total_cents BIGINT NOT NULL DEFAULT 0,
+				modern_total_cents BIGINT NOT NULL DEFAULT 0,
+				legacy_usd_cents BIGINT NOT NULL DEFAULT 0,
+				modern_usd_cents BIGINT NOT NULL DEFAULT 0,
+				latency_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_shadow_diffs_created ON shadow_diffs (created_at DESC)`,
+			`CREATE TABLE IF NOT EXISTS historical_records (
+				seq_id BIGINT PRIMARY KEY,
+				payload_json TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS backfill_jobs (
+				id TEXT PRIMARY KEY,
+				status TEXT NOT NULL,
+				total_rows BIGINT NOT NULL,
+				processed_rows BIGINT NOT NULL DEFAULT 0,
+				matched_rows BIGINT NOT NULL DEFAULT 0,
+				mismatched_rows BIGINT NOT NULL DEFAULT 0,
+				cursor_seq BIGINT NOT NULL DEFAULT 0,
+				chunk_size BIGINT NOT NULL DEFAULT 100,
+				legacy_sum_cents BIGINT NOT NULL DEFAULT 0,
+				modern_sum_cents BIGINT NOT NULL DEFAULT 0,
+				legacy_sha256 TEXT NOT NULL DEFAULT '',
+				modern_sha256 TEXT NOT NULL DEFAULT '',
+				duration_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS backfill_chunks (
+				job_id TEXT NOT NULL,
+				chunk_index BIGINT NOT NULL,
+				start_seq BIGINT NOT NULL,
+				end_seq BIGINT NOT NULL,
+				row_count BIGINT NOT NULL,
+				mismatch_count BIGINT NOT NULL,
+				legacy_sum_cents BIGINT NOT NULL,
+				modern_sum_cents BIGINT NOT NULL,
+				legacy_checksum TEXT NOT NULL,
+				modern_checksum TEXT NOT NULL,
+				status TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				PRIMARY KEY (job_id, chunk_index)
+			)`,
+			`CREATE TABLE IF NOT EXISTS cutover_audit_logs (
+				id TEXT PRIMARY KEY,
+				event_type TEXT NOT NULL,
+				actor TEXT NOT NULL,
+				from_state TEXT NOT NULL DEFAULT '',
+				to_state TEXT NOT NULL DEFAULT '',
+				note TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_audit_created ON cutover_audit_logs (created_at DESC)`,
+		},
+	},
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at TEXT NOT NULL
+		)
+	`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	for _, m := range migrations {
+		var exists int
+		if err := s.db.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`), m.version).Scan(&exists); err != nil {
+			return fmt.Errorf("check migration %d: %w", m.version, err)
+		}
+		if exists > 0 {
+			continue
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		for _, stmt := range m.statements {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("apply migration %d (%s): %w", m.version, m.name, err)
+			}
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			s.rebind(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`),
+			m.version, m.name, time.Now().UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}

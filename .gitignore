@@ -1,0 +1,9 @@
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+bin/
+web/node_modules/
+web/dist/
+.DS_Store

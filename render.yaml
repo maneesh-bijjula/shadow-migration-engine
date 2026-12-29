@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: shadow-migration-engine
+    runtime: docker
+    plan: free
+    region: oregon
+    autoDeploy: true
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATA_DIR
+        value: /app/data
+      - key: DATABASE_URL
+        value: sqlite:///app/data/migration.db
+      - key: LEGACY_UPSTREAM_URL
+        sync: false
+      - key: MODERN_UPSTREAM_URL
+        sync: false
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
