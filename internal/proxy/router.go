@@ -115,6 +115,46 @@ func BucketForCustomer(customerID string) int {
 	return int(h.Sum32() % 100)
 }
 
+// RouteDecision applies deterministic ring-based canary precedence:
+// breaker -> shadow stage -> denylist holdback -> allowlist ring -> full/reverse_shadow -> region ring -> FNV-1a bucket.
+func RouteDecision(st store.MigrationState, customerID, region string) (bool, string) {
+	if st.BreakerTripped {
+		return false, "breaker_tripped"
+	}
+	if st.Stage == store.StageShadow {
+		return false, "stage_shadow"
+	}
+	for _, id := range st.CanaryDenylist {
+		if id == customerID {
+			return false, "denylist_holdback"
+		}
+	}
+	for _, id := range st.CanaryAllowlist {
+		if id == customerID {
+			return true, "allowlist_ring"
+		}
+	}
+	if st.Stage == store.StageFull100 || st.Stage == store.StageReverseShadow {
+		return true, st.Stage
+	}
+	if len(st.CanaryRegions) > 0 {
+		allowed := false
+		for _, reg := range st.CanaryRegions {
+			if reg == region {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return false, "region_ring_excluded"
+		}
+	}
+	if BucketForCustomer(customerID) < st.CanaryPct {
+		return true, "fnv1a_bucket"
+	}
+	return false, "fnv1a_bucket"
+}
+
 // HandleQuote serves the primary response immediately while teeing the shadow engine
 // asynchronously via a bounded worker pool (dropping safely under backpressure).
 func (r *Router) HandleQuote(ctx context.Context, req engines.QuoteRequest) (engines.QuoteResponse, string, error) {
@@ -137,15 +177,7 @@ func (r *Router) HandleQuote(ctx context.Context, req engines.QuoteRequest) (eng
 		return engines.QuoteResponse{}, "", err
 	}
 
-	serveModern := false
-	if !st.BreakerTripped {
-		switch st.Stage {
-		case store.StageFull100:
-			serveModern = true
-		case store.StageCanary5, store.StageCanary25:
-			serveModern = BucketForCustomer(req.CustomerID) < st.CanaryPct
-		}
-	}
+	serveModern, _ := RouteDecision(st, req.CustomerID, req.Region)
 
 	primaryEng := "legacy"
 	var primaryResp engines.QuoteResponse
@@ -206,7 +238,7 @@ func (r *Router) ExecuteBatchSync(ctx context.Context, reqs []engines.QuoteReque
 		if err != nil {
 			return nil, err
 		}
-		serveModern := !st.BreakerTripped && (st.Stage == store.StageFull100 || (st.CanaryPct > 0 && BucketForCustomer(req.CustomerID) < st.CanaryPct))
+		serveModern, _ := RouteDecision(st, req.CustomerID, req.Region)
 		primaryEng := "legacy"
 		var primaryResp engines.QuoteResponse
 		if serveModern {

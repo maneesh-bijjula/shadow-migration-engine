@@ -13,6 +13,7 @@ import (
 
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/backfill"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/config"
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/dualwrite"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/engines"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/metrics"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/notify"
@@ -58,6 +59,10 @@ func main() {
 					fmt.Sprintf("Seeded initial live shadow cohort (matched=%v, mismatched=%v).", res["matched"], res["mismatched"]),
 				)
 			}
+		}
+		if rep, err := st.ReconcileLedgers(bootCtx); err == nil && rep.TotalLegacy == 0 && rep.TotalModern == 0 {
+			rec := dualwrite.NewReconciler(st)
+			_, _, _ = rec.SimulateBatch(bootCtx, 15, true, 20261229)
 		}
 	}
 

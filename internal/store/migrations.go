@@ -132,6 +132,59 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_webhook_created ON webhook_deliveries (created_at DESC)`,
 		},
 	},
+	{
+		version: 3,
+		name:    "v3_rings_dualwrite_and_generic_proxy",
+		statements: []string{
+			`ALTER TABLE migration_state ADD COLUMN canary_allowlist_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE migration_state ADD COLUMN canary_denylist_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE migration_state ADD COLUMN canary_regions_json TEXT NOT NULL DEFAULT '[]'`,
+			`CREATE TABLE IF NOT EXISTS legacy_ledger (
+				idempotency_key TEXT PRIMARY KEY,
+				customer_id TEXT NOT NULL,
+				amount_cents BIGINT NOT NULL,
+				currency TEXT NOT NULL,
+				version BIGINT NOT NULL,
+				status TEXT NOT NULL,
+				payload_hash TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS modern_ledger (
+				idempotency_key TEXT PRIMARY KEY,
+				customer_id TEXT NOT NULL,
+				amount_cents BIGINT NOT NULL,
+				currency TEXT NOT NULL,
+				version BIGINT NOT NULL,
+				status TEXT NOT NULL,
+				payload_hash TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS dual_write_events (
+				id TEXT PRIMARY KEY,
+				idempotency_key TEXT NOT NULL,
+				fault_injected TEXT NOT NULL DEFAULT '',
+				legacy_ok INTEGER NOT NULL,
+				modern_ok INTEGER NOT NULL,
+				drifted INTEGER NOT NULL,
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_dual_write_events_created ON dual_write_events (created_at DESC)`,
+			`CREATE TABLE IF NOT EXISTS generic_shadow_logs (
+				id TEXT PRIMARY KEY,
+				method TEXT NOT NULL,
+				path TEXT NOT NULL,
+				status_legacy INTEGER NOT NULL,
+				status_modern INTEGER NOT NULL,
+				matched INTEGER NOT NULL,
+				diff_count INTEGER NOT NULL,
+				diffs_json TEXT NOT NULL,
+				latency_legacy_ms DOUBLE PRECISION NOT NULL,
+				latency_modern_ms DOUBLE PRECISION NOT NULL,
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_generic_shadow_created ON generic_shadow_logs (created_at DESC)`,
+		},
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
