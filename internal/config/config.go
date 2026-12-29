@@ -18,6 +18,7 @@ type Config struct {
 	ShadowQueueSize   int
 	ShadowTimeoutMS   int
 	UpstreamTimeoutMS int
+	SeedDemoTraffic   bool
 }
 
 func Load() Config {
@@ -33,7 +34,16 @@ func Load() Config {
 		ShadowQueueSize:   getInt("SHADOW_QUEUE_SIZE", 1024),
 		ShadowTimeoutMS:   getInt("SHADOW_TIMEOUT_MS", 2500),
 		UpstreamTimeoutMS: getInt("UPSTREAM_TIMEOUT_MS", 5000),
+		SeedDemoTraffic:   getBool("SEED_DEMO_TRAFFIC", true),
 	}
+}
+
+func getBool(key string, def bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if v == "" {
+		return def
+	}
+	return v == "1" || v == "true" || v == "yes"
 }
 
 func getString(key, def string) string {

@@ -9,9 +9,11 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/backfill"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/config"
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/engines"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/metrics"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/proxy"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/server"
@@ -35,6 +37,24 @@ func main() {
 	reg := metrics.NewRegistry()
 	router := proxy.NewRouter(cfg, st, reg, logger)
 	bf := backfill.NewWorker(st, reg)
+
+	// Seed an initial live shadow cohort on empty DB so recruiters land directly on active diff clusters.
+	if cfg.SeedDemoTraffic {
+		if sum, err := st.GetShadowSummary(bootCtx, 20); err == nil && sum.TotalExecutions == 0 {
+			seedBatch := engines.GenerateTrafficBatch(120, 20261229)
+			if res, err := router.ExecuteBatchSync(bootCtx, seedBatch); err == nil {
+				_ = st.AppendAudit(
+					bootCtx,
+					"seed_shadow_batch",
+					"platform-bootstrap",
+					"empty",
+					"120 txns",
+					fmt.Sprintf("Seeded initial live shadow cohort (matched=%v, mismatched=%v).", res["matched"], res["mismatched"]),
+				)
+			}
+		}
+	}
+
 	srv := server.New(cfg, st, router, bf, reg, logger)
 
 	httpSrv := &http.Server{

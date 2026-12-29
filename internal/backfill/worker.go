@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/diff"
@@ -14,9 +16,13 @@ import (
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/store"
 )
 
+// ErrBackfillRunning prevents concurrent backfill jobs from racing on cursor/checksum state.
+var ErrBackfillRunning = errors.New("backfill job is already running")
+
 type Worker struct {
 	store   *store.Store
 	metrics *metrics.Registry
+	runMu   sync.Mutex
 }
 
 func NewWorker(st *store.Store, reg *metrics.Registry) *Worker {
@@ -27,6 +33,11 @@ func NewWorker(st *store.Store, reg *metrics.Registry) *Worker {
 // and canonical SHA-256 checksums per chunk and across the complete ledger.
 // Setting maxChunks > 0 pauses cleanly after N chunks to demonstrate crash/resume durability.
 func (w *Worker) Run(ctx context.Context, chunkSize int64, maxChunks int, actor string) (store.BackfillJob, error) {
+	if !w.runMu.TryLock() {
+		return store.BackfillJob{}, ErrBackfillRunning
+	}
+	defer w.runMu.Unlock()
+
 	if chunkSize <= 0 || chunkSize > 500 {
 		chunkSize = 100
 	}
@@ -50,8 +61,9 @@ func (w *Worker) Run(ctx context.Context, chunkSize int64, maxChunks int, actor 
 		job = *existing
 		job.Status = "running"
 	} else {
-		// Start a clean backfill job.
-		_ = w.store.ResetBackfill(ctx)
+		if err := w.store.ResetBackfill(ctx); err != nil {
+			return store.BackfillJob{}, fmt.Errorf("reset previous backfill: %w", err)
+		}
 		job = store.BackfillJob{
 			ID:        store.NewID("bf"),
 			Status:    "running",
@@ -59,12 +71,17 @@ func (w *Worker) Run(ctx context.Context, chunkSize int64, maxChunks int, actor 
 			ChunkSize: chunkSize,
 		}
 	}
+	initialCursor := job.CursorSeq
 	if err := w.store.UpsertBackfillJob(ctx, job); err != nil {
 		return job, err
 	}
 
 	chunksProcessed := 0
 	for job.CursorSeq < totalRows {
+		if err := ctx.Err(); err != nil {
+			job.Status = "paused"
+			break
+		}
 		if maxChunks > 0 && chunksProcessed >= maxChunks {
 			job.Status = "paused"
 			break
@@ -169,7 +186,7 @@ func (w *Worker) Run(ctx context.Context, chunkSize int64, maxChunks int, actor 
 		ctx,
 		"backfill_"+job.Status,
 		actor,
-		fmt.Sprintf("cursor=%d", job.CursorSeq-int64(chunksProcessed)*job.ChunkSize),
+		fmt.Sprintf("cursor=%d", initialCursor),
 		job.Status,
 		fmt.Sprintf("Backfill %s: %d/%d rows, mismatches=%d, legacy_sha=%s, modern_sha=%s",
 			job.ID, job.ProcessedRows, job.TotalRows, job.MismatchedRows, job.LegacySHA256, job.ModernSHA256),

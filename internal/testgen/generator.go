@@ -23,7 +23,14 @@ func GenerateGoRegressionTest(signature, label, category, sampleReqJSON, sampleL
 			sb.WriteString(strings.ToUpper(p[:1]) + p[1:])
 		}
 	}
+	sigSuffix := strings.TrimPrefix(signature, "sig-")
+	if len(sigSuffix) > 6 {
+		sigSuffix = sigSuffix[:6]
+	}
 	funcName := "TestParity_" + sb.String()
+	if sigSuffix != "" {
+		funcName += "_" + sigSuffix
+	}
 
 	return fmt.Sprintf(`package engines_test
 

@@ -2,6 +2,10 @@
 
 A production zero-downtime legacy-to-modern migration platform inspired by GitHub Scientist, Stripe's dual-execution billing migrations, and checksummed ETL cutovers. Built with **Go (stdlib `net/http`, `pgx/v5`, pure-Go SQLite WAL)**, **PostgreSQL 16**, **React 19 / TypeScript / Tailwind CSS**, and **Docker Compose**.
 
+**[Open Live Demo →](https://shadow-migration-engine.onrender.com)**
+
+![Shadow Migration Engine control plane showing live shadow comparisons, parity match rate, dollar drift, canary safety gates, and parity compatibility flags](docs/screenshots/console.png)
+
 Routes live traffic through a non-blocking **Shadow Proxy**, compares legacy and candidate responses with a canonical **Equivalence Diff Engine**, clusters mismatches into actionable **root-cause signatures** with dollar-drift attribution, executes **resumable chunked backfills** with SHA-256 and integer-cent checksums, enforces **sticky canary cutover gates** with an **automatic circuit breaker**, and exports runnable **Go regression tests** straight from captured discrepancies.
 
 ## Architecture
@@ -44,9 +48,10 @@ Measured locally on Apple M3 (`darwin/arm64`, Go 1.27.5):
 
 | Metric | Result |
 | --- | ---: |
-| `BenchmarkCompareResponses` (canonical recursive diff + clustering) | **`14,426 ns/op`** (`~69,300 diffs/s` per core, `9,659 B/op`) |
+| `BenchmarkCompareResponses` (typed fast path, canonical diff + clustering) | **`686.8 ns/op`** (**`21.0×`** faster vs generic JSON; `1,479 B/op`, `25 allocs/op`, `~1.45M diffs/s`) |
+| `BenchmarkCompareResponses_GenericJSON` (arbitrary JSON + exact `json.Number` precision) | **`15,331 ns/op`** (`13,043 B/op`, `248 allocs/op`) |
 | `go vet` & `go test -race ./...` | All tests passing (`0` race conditions) |
-| Full E2E lifecycle (`shadow → parity → resumable backfill 400→1000 → canary_5 → canary_25 → full_100 → circuit-breaker rollback`) | **`0.73 s`** |
+| Full E2E lifecycle (`shadow → parity → resumable backfill 400→1000 → canary_5 → canary_25 → full_100 → circuit-breaker rollback`) | **`0.42 s`** |
 | PostgreSQL 16 integration (`TestPostgresIntegration`) | Verified in GitHub Actions CI (`postgres:16-alpine`) |
 
 ## Run with Docker Compose (PostgreSQL 16)

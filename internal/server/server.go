@@ -4,7 +4,9 @@ import (
 	"crypto/hmac"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -206,6 +208,12 @@ func (s *Server) handleQuote(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "at least one line item is required"})
 		return
 	}
+	for _, ln := range req.Lines {
+		if ln.Quantity <= 0 || ln.UnitPriceCents < 0 || ln.TaxRateBPS < 0 {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "line quantity must be > 0 and prices/tax rates must be >= 0"})
+			return
+		}
+	}
 	resp, engine, err := s.router.HandleQuote(r.Context(), req)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -231,7 +239,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	job, _ := s.store.GetLatestBackfillJob(r.Context())
+	job, err := s.store.GetLatestBackfillJob(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	matchRate := 100.0
 	if sum.TotalExecutions > 0 {
 		matchRate = (float64(sum.MatchedCount) / float64(sum.TotalExecutions)) * 100.0
@@ -297,7 +309,10 @@ func (s *Server) handleTrafficBatch(w http.ResponseWriter, r *http.Request) {
 		Count int   `json:"count"`
 		Seed  int64 `json:"seed"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid batch JSON"})
+		return
+	}
 	if body.Count <= 0 {
 		body.Count = 100
 	}
@@ -384,14 +399,13 @@ func (s *Server) handleUpdateParity(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid parity flags JSON"})
 		return
 	}
-	st, err := s.store.GetState(r.Context())
+	var prevRaw []byte
+	st, err := s.store.MutateState(r.Context(), func(cur *store.MigrationState) error {
+		prevRaw, _ = json.Marshal(cur.ParityFlags)
+		cur.ParityFlags = flags
+		return nil
+	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	prevRaw, _ := json.Marshal(st.ParityFlags)
-	st.ParityFlags = flags
-	if err := s.store.UpdateState(r.Context(), st); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -411,26 +425,24 @@ func (s *Server) handleUpdateRules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid rules JSON"})
 		return
 	}
-	st, err := s.store.GetState(r.Context())
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
 	if body.Rules.NumericToleranceCents < 0 {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "numeric_tolerance_cents must be >= 0"})
 		return
 	}
-	st.Rules = body.Rules
-	if body.MaxMismatchRatePct != nil && *body.MaxMismatchRatePct >= 0 && *body.MaxMismatchRatePct <= 100 {
-		st.MaxMismatchRatePct = *body.MaxMismatchRatePct
-	}
-	if body.BreakerWindow != nil && *body.BreakerWindow >= 5 && *body.BreakerWindow <= 500 {
-		st.BreakerWindow = *body.BreakerWindow
-	}
-	if body.SampleRatePct != nil && *body.SampleRatePct >= 1 && *body.SampleRatePct <= 100 {
-		st.SampleRatePct = *body.SampleRatePct
-	}
-	if err := s.store.UpdateState(r.Context(), st); err != nil {
+	st, err := s.store.MutateState(r.Context(), func(cur *store.MigrationState) error {
+		cur.Rules = body.Rules
+		if body.MaxMismatchRatePct != nil && *body.MaxMismatchRatePct >= 0 && *body.MaxMismatchRatePct <= 100 {
+			cur.MaxMismatchRatePct = *body.MaxMismatchRatePct
+		}
+		if body.BreakerWindow != nil && *body.BreakerWindow >= 5 && *body.BreakerWindow <= 500 {
+			cur.BreakerWindow = *body.BreakerWindow
+		}
+		if body.SampleRatePct != nil && *body.SampleRatePct >= 1 && *body.SampleRatePct <= 100 {
+			cur.SampleRatePct = *body.SampleRatePct
+		}
+		return nil
+	})
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -451,23 +463,26 @@ func (s *Server) handleCutoverAdvance(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "target_stage must be canary_5, canary_25, or full_100"})
 		return
 	}
-	st, err := s.store.GetState(r.Context())
+	var prev string
+	var gateBlockers []string
+	errGateBlocked := errors.New("gate blocked")
+	st, err := s.store.MutateState(r.Context(), func(cur *store.MigrationState) error {
+		sum, _ := s.store.GetShadowSummary(r.Context(), cur.BreakerWindow)
+		job, _ := s.store.GetLatestBackfillJob(r.Context())
+		gateBlockers = evaluateGateBlockers(*cur, sum, job)[target]
+		if len(gateBlockers) > 0 {
+			return errGateBlocked
+		}
+		prev = cur.Stage
+		cur.Stage = target
+		cur.CanaryPct = store.StageCanaryPct(target)
+		return nil
+	})
+	if errors.Is(err, errGateBlocked) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "safety gate blocked promotion", "blockers": gateBlockers})
+		return
+	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	sum, _ := s.store.GetShadowSummary(r.Context(), st.BreakerWindow)
-	job, _ := s.store.GetLatestBackfillJob(r.Context())
-	blockers := evaluateGateBlockers(st, sum, job)[target]
-	if len(blockers) > 0 {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "safety gate blocked promotion", "blockers": blockers})
-		return
-	}
-
-	prev := st.Stage
-	st.Stage = target
-	st.CanaryPct = store.StageCanaryPct(target)
-	if err := s.store.UpdateState(r.Context(), st); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -476,15 +491,14 @@ func (s *Server) handleCutoverAdvance(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCutoverRollback(w http.ResponseWriter, r *http.Request) {
-	st, err := s.store.GetState(r.Context())
+	var prev string
+	st, err := s.store.MutateState(r.Context(), func(cur *store.MigrationState) error {
+		prev = cur.Stage
+		cur.Stage = store.StageShadow
+		cur.CanaryPct = 0
+		return nil
+	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	prev := st.Stage
-	st.Stage = store.StageShadow
-	st.CanaryPct = 0
-	if err := s.store.UpdateState(r.Context(), st); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -493,14 +507,12 @@ func (s *Server) handleCutoverRollback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClearBreaker(w http.ResponseWriter, r *http.Request) {
-	st, err := s.store.GetState(r.Context())
+	st, err := s.store.MutateState(r.Context(), func(cur *store.MigrationState) error {
+		cur.BreakerTripped = false
+		cur.BreakerReason = ""
+		return nil
+	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	st.BreakerTripped = false
-	st.BreakerReason = ""
-	if err := s.store.UpdateState(r.Context(), st); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -534,6 +546,10 @@ func (s *Server) handleRunBackfill(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body)
 	job, err := s.backfill.Run(r.Context(), body.ChunkSize, body.MaxChunks, actorFrom(r))
 	if err != nil {
+		if errors.Is(err, backfill.ErrBackfillRunning) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}

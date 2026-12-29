@@ -807,16 +807,35 @@ export default function App() {
                         <Code2 className="h-3.5 w-3.5" />
                         {generatedTest.filename}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(generatedTest.code);
-                          flash('ok', `Copied ${generatedTest.filename} to clipboard.`);
-                        }}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded border border-cyan-500/40 px-2 py-0.5 text-[11px] text-cyan-200 hover:bg-cyan-500/15"
-                      >
-                        <Copy className="h-3 w-3" /> Copy
-                      </button>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(generatedTest.code);
+                            flash('ok', `Copied ${generatedTest.filename} to clipboard.`);
+                          }}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-cyan-500/40 px-2 py-0.5 text-[11px] text-cyan-200 hover:bg-cyan-500/15"
+                        >
+                          <Copy className="h-3 w-3" /> Copy
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const blob = new Blob([generatedTest.code], { type: 'text/plain;charset=utf-8' });
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = generatedTest.filename;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            URL.revokeObjectURL(url);
+                          }}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-emerald-500/40 px-2 py-0.5 text-[11px] text-emerald-200 hover:bg-emerald-500/15"
+                        >
+                          <Download className="h-3 w-3" /> Download .go
+                        </button>
+                      </div>
                     </div>
                     <pre className="max-h-64 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[10px] text-emerald-200">
                       {generatedTest.code}
