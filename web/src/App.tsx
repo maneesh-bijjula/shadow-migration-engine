@@ -1,0 +1,1117 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Code2,
+  Copy,
+  Database,
+  Download,
+  FileCode2,
+  GitCompareArrows,
+  History,
+  PauseCircle,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Sliders,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import { apiDownload, apiFetch } from './api';
+import type {
+  AuditLogItem,
+  BackfillChunk,
+  BackfillJob,
+  DiffCluster,
+  FieldDiff,
+  OverviewData,
+  ParityFlags,
+} from './types';
+
+type Tab = 'cutover' | 'clusters' | 'backfill' | 'rules' | 'audit' | 'metrics';
+
+const STAGES = [
+  { id: 'shadow', label: 'Shadow', pct: '0% live' },
+  { id: 'canary_5', label: 'Canary 5%', pct: 'sticky hash' },
+  { id: 'canary_25', label: 'Canary 25%', pct: 'checksum gate' },
+  { id: 'full_100', label: 'Full 100%', pct: '0 open clusters' },
+] as const;
+
+const PARITY_META: Array<{ key: keyof ParityFlags; title: string; desc: string }> = [
+  { key: 'match_round_half_up', title: 'Half-Up Rounding', desc: 'Match legacy half-away-from-zero instead of banker’s rounding.' },
+  { key: 'match_utc_cutoff', title: 'UTC Promo Cutoff', desc: 'Evaluate promo expiration in UTC rather than customer timezone.' },
+  { key: 'match_null_discount_code', title: 'Null→Empty Coercion', desc: 'Emit non-null false/"" on omitted discount codes.' },
+  { key: 'match_compound_discount', title: 'Stacked Discounts', desc: 'Compound multiple promo codes multiplicatively.' },
+  { key: 'match_fx_truncation', title: 'FX Cent Truncation', desc: 'Truncate sub-cent FX conversion remainders like legacy.' },
+  { key: 'match_line_tax_rounding', title: 'Per-Line Tax Rounding', desc: 'Round tax per SKU line instead of weighted invoice subtotal.' },
+];
+
+function fmtUSD(cents: number | null | undefined): string {
+  if (cents === null || cents === undefined) return '—';
+  return (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 });
+}
+
+function fmtTime(iso: string): string {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch {
+    return iso;
+  }
+}
+
+export default function App() {
+  const [tab, setTab] = useState<Tab>('cutover');
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const [overview, setOverview] = useState<OverviewData | null>(null);
+  const [clusters, setClusters] = useState<DiffCluster[]>([]);
+  const [selectedSig, setSelectedSig] = useState<string | null>(null);
+  const [generatedTest, setGeneratedTest] = useState<{ filename: string; code: string } | null>(null);
+
+  const [backfillJob, setBackfillJob] = useState<BackfillJob | null>(null);
+  const [backfillChunks, setBackfillChunks] = useState<BackfillChunk[]>([]);
+  const [histTotal, setHistTotal] = useState(1000);
+
+  const [audit, setAudit] = useState<AuditLogItem[]>([]);
+  const [promText, setPromText] = useState('');
+
+  // Editable rules draft
+  const [ignorePathsText, setIgnorePathsText] = useState('$.computed_at, $.engine_version, $.request_id');
+  const [unorderedText, setUnorderedText] = useState('$.tax_lines');
+  const [toleranceCents, setToleranceCents] = useState(0);
+  const [nullEqEmpty, setNullEqEmpty] = useState(false);
+  const [slaPct, setSlaPct] = useState(2.0);
+  const [breakerWindow, setBreakerWindow] = useState(20);
+  const [sampleRatePct, setSampleRatePct] = useState(100);
+  const [rulesInitialized, setRulesInitialized] = useState(false);
+
+  const flash = useCallback((kind: 'ok' | 'err', text: string) => {
+    setBanner({ kind, text });
+    window.setTimeout(() => setBanner((p) => (p?.text === text ? null : p)), 5000);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [ov, cl, bf, aud] = await Promise.all([
+        apiFetch<OverviewData>('/api/overview'),
+        apiFetch<{ items: DiffCluster[] }>('/api/clusters'),
+        apiFetch<{ total_historical_records: number; job: BackfillJob | null; chunks: BackfillChunk[] }>('/api/backfill'),
+        apiFetch<{ items: AuditLogItem[] }>('/api/audit'),
+      ]);
+      setOverview(ov);
+      setClusters(cl.items);
+      setSelectedSig((prev) => (prev && cl.items.some((x) => x.signature === prev) ? prev : cl.items[0]?.signature ?? null));
+      setHistTotal(bf.total_historical_records);
+      setBackfillJob(bf.job);
+      setBackfillChunks(bf.chunks);
+      setAudit(aud.items);
+
+      if (!rulesInitialized) {
+        setIgnorePathsText((ov.state.rules.ignore_paths || []).join(', '));
+        setUnorderedText((ov.state.rules.unordered_array_paths || []).join(', '));
+        setToleranceCents(ov.state.rules.numeric_tolerance_cents || 0);
+        setNullEqEmpty(Boolean(ov.state.rules.treat_null_equal_empty));
+        setSlaPct(ov.state.max_mismatch_rate_pct);
+        setBreakerWindow(ov.state.breaker_window);
+        setSampleRatePct(ov.state.sample_rate_pct);
+        setRulesInitialized(true);
+      }
+
+      const mRes = await fetch('/metrics');
+      if (mRes.ok) setPromText(await mRes.text());
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Failed to load control plane');
+    } finally {
+      setLoading(false);
+    }
+  }, [flash, rulesInitialized]);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  const runTraffic = async (count: number) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ executed: number; matched: number; mismatched: number; breaker_fired: boolean }>(
+        '/api/traffic/batch',
+        { method: 'POST', body: JSON.stringify({ count }) }
+      );
+      if (res.breaker_fired) {
+        flash('err', `Circuit breaker tripped during batch! Auto-rolled back to shadow (mismatched=${res.mismatched}/${res.executed}).`);
+      } else {
+        flash('ok', `Executed ${res.executed} shadow requests: ${res.matched} matched, ${res.mismatched} mismatched.`);
+      }
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Batch failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetTraffic = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiFetch('/api/traffic/reset', { method: 'POST' });
+      setGeneratedTest(null);
+      flash('ok', 'Cleared shadow ledger and diff clusters.');
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Reset failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const updateParity = async (next: ParityFlags, msg: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiFetch('/api/parity', { method: 'PUT', body: JSON.stringify(next) });
+      flash('ok', msg);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Parity update failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const advanceStage = async (target: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiFetch('/api/cutover/advance', { method: 'POST', body: JSON.stringify({ target_stage: target }) });
+      flash('ok', `Promoted live traffic to ${target}.`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Promotion blocked');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rollbackStage = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiFetch('/api/cutover/rollback', { method: 'POST' });
+      flash('ok', 'Emergency rollback complete — 100% traffic restored to legacy.');
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Rollback failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearBreaker = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiFetch('/api/cutover/clear-breaker', { method: 'POST' });
+      flash('ok', 'Circuit breaker cleared and re-armed.');
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Failed to clear breaker');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runBackfill = async (maxChunks: number) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ job: BackfillJob }>('/api/backfill/run', {
+        method: 'POST',
+        body: JSON.stringify({ chunk_size: 100, max_chunks: maxChunks }),
+      });
+      flash(
+        res.job.status === 'failed_checksum' ? 'err' : 'ok',
+        `Backfill ${res.job.status}: ${res.job.processed_rows}/${res.job.total_rows} rows (mismatches=${res.job.mismatched_rows}).`
+      );
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Backfill failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetBackfill = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiFetch('/api/backfill/reset', { method: 'POST' });
+      flash('ok', 'Backfill job reset.');
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Reset failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setClusterStatus = async (sig: string, status: 'open' | 'accepted' | 'fixed') => {
+    try {
+      await apiFetch(`/api/clusters/${sig}/status`, { method: 'POST', body: JSON.stringify({ status }) });
+      flash('ok', `Marked cluster ${sig} as ${status}.`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Update failed');
+    }
+  };
+
+  const generateTest = async (sig: string) => {
+    try {
+      const res = await apiFetch<{ filename: string; code: string }>(`/api/clusters/${sig}/test`);
+      setGeneratedTest({ filename: res.filename, code: res.code });
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Failed to generate Go test');
+    }
+  };
+
+  const saveRules = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiFetch('/api/rules', {
+        method: 'PUT',
+        body: JSON.stringify({
+          rules: {
+            ignore_paths: ignorePathsText.split(',').map((s) => s.trim()).filter(Boolean),
+            unordered_array_paths: unorderedText.split(',').map((s) => s.trim()).filter(Boolean),
+            numeric_tolerance_cents: Number(toleranceCents),
+            treat_null_equal_empty: nullEqEmpty,
+          },
+          max_mismatch_rate_pct: Number(slaPct),
+          breaker_window: Number(breakerWindow),
+          sample_rate_pct: Number(sampleRatePct),
+        }),
+      });
+      flash('ok', 'Saved equivalence rules & circuit-breaker SLA.');
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Failed to save rules');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const st = overview?.state;
+  const sum = overview?.summary;
+  const selectedCluster = clusters.find((c) => c.signature === selectedSig) ?? clusters[0] ?? null;
+  let parsedDiffs: FieldDiff[] = [];
+  if (selectedCluster) {
+    try {
+      parsedDiffs = JSON.parse(selectedCluster.sample_diffs_json) as FieldDiff[];
+    } catch {
+      parsedDiffs = [];
+    }
+  }
+
+  const bfPct = backfillJob && backfillJob.total_rows > 0
+    ? Math.round((backfillJob.processed_rows / backfillJob.total_rows) * 100)
+    : 0;
+
+  return (
+    <div className="mx-auto max-w-[1440px] px-4 py-5 sm:px-6 lg:px-8">
+      {/* Header */}
+      <header className="mb-5 flex flex-col gap-3 border-b border-slate-800/80 pb-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-500/40 bg-cyan-500/10 text-cyan-300">
+            <GitCompareArrows className="h-5 w-5" />
+          </div>
+          <div>
+            <h1 className="text-lg font-semibold tracking-tight text-white">Shadow Migration Engine</h1>
+            <p className="text-xs text-slate-400">
+              Dual-execution shadow proxy · Equivalence diffing · Checksummed backfill · Canary cutover breaker
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 lg:flex-nowrap">
+          <span
+            className={`whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-[11px] font-mono font-semibold uppercase ${
+              st?.breaker_tripped
+                ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
+                : st?.stage === 'full_100'
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-cyan-500/35 bg-cyan-500/10 text-cyan-300'
+            }`}
+          >
+            {st?.breaker_tripped ? 'BREAKER TRIPPED' : `${st?.stage ?? 'shadow'} (${st?.canary_pct ?? 0}%)`}
+          </span>
+          <span className="whitespace-nowrap rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] font-mono text-slate-300">
+            go · {overview?.db_dialect ?? 'sqlite'}
+          </span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void runTraffic(200)}
+            className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-60"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            Run 200 Shadow Txns
+          </button>
+          <button
+            type="button"
+            onClick={() => void refreshAll()}
+            className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-800 bg-slate-900/80 px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-600 hover:text-white"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
+      </header>
+
+      {banner && (
+        <div
+          role="status"
+          className={`mb-4 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium ${
+            banner.kind === 'ok'
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+          }`}
+        >
+          {banner.kind === 'ok' ? <CheckCircle2 className="h-4 w-4 shrink-0" /> : <XCircle className="h-4 w-4 shrink-0" />}
+          <span>{banner.text}</span>
+        </div>
+      )}
+
+      {st?.breaker_tripped && (
+        <div
+          role="alert"
+          className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/45 bg-rose-500/10 p-3.5 text-xs text-rose-200"
+        >
+          <div className="flex items-start gap-2">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+            <div>
+              <div className="font-semibold">Automatic Circuit Breaker Tripped — Traffic Snapped to Legacy</div>
+              <div>{st.breaker_reason}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void clearBreaker()}
+            className="cursor-pointer rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500/30"
+          >
+            Clear Breaker
+          </button>
+        </div>
+      )}
+
+      {/* KPI Strip */}
+      <section className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
+        <Kpi label="Total Txns" value={String(sum?.total_executions ?? 0)} sub={`L:${sum?.served_legacy ?? 0} · M:${sum?.served_modern ?? 0}`} />
+        <Kpi
+          label="Parity Match Rate"
+          value={`${(overview?.match_rate_pct ?? 100).toFixed(1)}%`}
+          sub={`recent err ${(overview?.recent_mismatch_pct ?? 0).toFixed(1)}%`}
+          accent={(overview?.match_rate_pct ?? 100) >= 99 ? 'text-emerald-300' : 'text-amber-300'}
+        />
+        <Kpi label="Open Clusters" value={String(sum?.open_clusters ?? 0)} sub={`${clusters.length} total signatures`} accent={sum?.open_clusters ? 'text-rose-300' : 'text-emerald-300'} />
+        <Kpi label="Total $ Drift" value={fmtUSD(sum?.total_drift_cents)} sub="minor-unit cumulative" accent={sum?.total_drift_cents ? 'text-amber-300' : 'text-emerald-300'} />
+        <Kpi
+          label="Backfill Checksum"
+          value={backfillJob ? backfillJob.status.replace('_', ' ').toUpperCase() : 'IDLE'}
+          sub={backfillJob ? `${backfillJob.processed_rows}/${backfillJob.total_rows} rows` : `${histTotal} historical`}
+          accent={backfillJob?.status === 'completed' ? 'text-emerald-300' : backfillJob?.status === 'failed_checksum' ? 'text-rose-300' : 'text-cyan-300'}
+        />
+        <Kpi
+          label="Proxy Overhead"
+          value={`${(overview?.metrics_snapshot.avg_proxy_ms ?? 0).toFixed(2)} ms`}
+          sub={`drops: ${overview?.metrics_snapshot.shadow_dropped ?? 0} · trips: ${overview?.metrics_snapshot.breaker_trips ?? 0}`}
+          accent="text-cyan-300"
+        />
+      </section>
+
+      {/* Tabs */}
+      <nav role="tablist" aria-label="Migration console sections" className="mb-5 flex gap-1 overflow-x-auto rounded-xl border border-slate-800/80 bg-slate-900/60 p-1">
+        {(
+          [
+            ['cutover', 'Shadow Traffic & Cutover', GitCompareArrows],
+            ['clusters', `Diff Clusters (${sum?.open_clusters ?? 0})`, AlertTriangle],
+            ['backfill', 'Backfill & Checksums', Database],
+            ['rules', 'Equivalence Rules', Sliders],
+            ['audit', `Audit Log (${audit.length})`, History],
+            ['metrics', 'Metrics & Runbook', Activity],
+          ] as const
+        ).map(([id, label, Icon]) => (
+          <button
+            key={id}
+            role="tab"
+            aria-selected={tab === id}
+            type="button"
+            onClick={() => setTab(id)}
+            className={`inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-medium transition ${
+              tab === id
+                ? 'bg-cyan-500/15 text-cyan-200 ring-1 ring-cyan-500/30'
+                : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'
+            }`}
+          >
+            <Icon className="h-3.5 w-3.5" />
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      {/* 1. Shadow Traffic & Cutover */}
+      {tab === 'cutover' && st && (
+        <div className="space-y-5">
+          {/* Cutover Stage Rail */}
+          <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Canary Cutover Pipeline (Server-Enforced Safety Gates)</h2>
+                <p className="text-xs text-slate-400">
+                  Customers are bucketed consistently via FNV-1a hash on <span className="font-mono">customer_id</span>. Automatic circuit breaker rolls back to legacy if recent mismatches exceed {st.max_mismatch_rate_pct.toFixed(1)}%.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void resetTraffic()}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-300 hover:border-slate-500"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Clear Ledger
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || st.stage === 'shadow'}
+                  onClick={() => void rollbackStage()}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Emergency Rollback
+                </button>
+              </div>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-4">
+              {STAGES.map((stage, idx) => {
+                const active = st.stage === stage.id;
+                const blockers = overview?.cutover_gate_blockers?.[stage.id] ?? [];
+                const canPromote = stage.id !== 'shadow' && !active;
+                return (
+                  <div
+                    key={stage.id}
+                    className={`flex flex-col justify-between rounded-xl border p-3.5 ${
+                      active
+                        ? 'border-cyan-500/60 bg-cyan-500/10'
+                        : 'border-slate-800 bg-slate-950/70'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-white">{idx + 1}. {stage.label}</span>
+                        {active && <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 font-mono text-[10px] text-cyan-200">ACTIVE</span>}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-400">{stage.pct}</div>
+                      {canPromote && blockers.length > 0 && (
+                        <ul className="mt-2 space-y-1 text-[10px] text-amber-300/90">
+                          {blockers.map((b, i) => <li key={i}>• {b}</li>)}
+                        </ul>
+                      )}
+                      {canPromote && blockers.length === 0 && (
+                        <div className="mt-2 flex items-center gap-1 text-[10px] text-emerald-300">
+                          <ShieldCheck className="h-3 w-3" /> All gates green
+                        </div>
+                      )}
+                    </div>
+                    {canPromote && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void advanceStage(stage.id)}
+                        className={`mt-3 inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold ${
+                          blockers.length === 0
+                            ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                            : 'border border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        Promote <ArrowRight className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid gap-5 lg:grid-cols-12">
+            {/* Parity Flags */}
+            <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5 lg:col-span-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-white">Modern Engine Parity Flags</h2>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void updateParity(
+                      {
+                        match_round_half_up: true,
+                        match_utc_cutoff: true,
+                        match_null_discount_code: true,
+                        match_compound_discount: true,
+                        match_fx_truncation: true,
+                        match_line_tax_rounding: true,
+                        inject_v2_regression: false,
+                      },
+                      'Enabled all legacy parity compatibility flags.'
+                    )
+                  }
+                  className="cursor-pointer rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  Converge All
+                </button>
+              </div>
+              <div className="space-y-2">
+                {PARITY_META.map((item) => {
+                  const enabled = Boolean(st.parity_flags[item.key]);
+                  return (
+                    <label key={item.key} className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2.5 text-xs">
+                      <div>
+                        <div className="font-medium text-slate-100">{item.title}</div>
+                        <div className="text-[11px] text-slate-400">{item.desc}</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={enabled}
+                        onChange={(e) =>
+                          void updateParity(
+                            { ...st.parity_flags, [item.key]: e.target.checked },
+                            `${item.title}: ${e.target.checked ? 'enabled' : 'disabled'}.`
+                          )
+                        }
+                        className="h-4 w-4 accent-emerald-400"
+                      />
+                    </label>
+                  );
+                })}
+                <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2.5 text-xs">
+                  <div>
+                    <div className="font-semibold text-rose-200">Inject Broken v2 Regression</div>
+                    <div className="text-[11px] text-rose-200/80">Adds phantom $19.99 surcharge to test automatic circuit breaker rollback during canary.</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={st.parity_flags.inject_v2_regression}
+                    onChange={(e) =>
+                      void updateParity(
+                        { ...st.parity_flags, inject_v2_regression: e.target.checked },
+                        e.target.checked ? 'Injected broken v2 regression!' : 'Removed broken v2 regression.'
+                      )
+                    }
+                    className="h-4 w-4 accent-rose-500"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* Recent Shadow Stream */}
+            <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5 lg:col-span-7">
+              <div className="mb-3 flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-white">Recent Shadow Comparisons</h2>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void runTraffic(30)}
+                  className="cursor-pointer rounded border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20"
+                >
+                  +30 Txns
+                </button>
+              </div>
+              <div className="max-h-[430px] overflow-auto rounded-xl border border-slate-800">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-950 text-[11px] text-slate-400">
+                    <tr>
+                      <th className="px-3 py-2">Request</th>
+                      <th className="px-3 py-2">Served By</th>
+                      <th className="px-3 py-2">Result</th>
+                      <th className="px-3 py-2 text-right">Legacy USD</th>
+                      <th className="px-3 py-2 text-right">Modern USD</th>
+                      <th className="px-3 py-2 text-right">Drift</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80 font-mono text-[11px]">
+                    {(overview?.recent_executions ?? []).length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="px-3 py-10 text-center font-sans text-xs text-slate-500">
+                          Click <strong className="text-cyan-300">Run 200 Shadow Txns</strong> to stream traffic through both Legacy and Modern engines.
+                        </td>
+                      </tr>
+                    )}
+                    {(overview?.recent_executions ?? []).map((r) => (
+                      <tr key={r.id}>
+                        <td className="px-3 py-2 text-slate-200">{r.request_id}</td>
+                        <td className="px-3 py-2">
+                          <span className={`rounded px-1.5 py-0.5 text-[10px] ${r.served_engine === 'modern' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-300'}`}>
+                            {r.served_engine}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2">
+                          {r.matched ? (
+                            <span className="text-emerald-400">MATCH</span>
+                          ) : (
+                            <span className="text-amber-300">{r.category}</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-right text-slate-300">{fmtUSD(r.legacy_usd_cents)}</td>
+                        <td className="px-3 py-2 text-right text-slate-200">{fmtUSD(r.modern_usd_cents)}</td>
+                        <td className={`px-3 py-2 text-right ${r.dollar_drift_cents > 0 ? 'text-rose-300' : 'text-slate-500'}`}>
+                          {r.dollar_drift_cents > 0 ? fmtUSD(r.dollar_drift_cents) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 2. Diff Clusters */}
+      {tab === 'clusters' && (
+        <div className="grid gap-5 lg:grid-cols-12">
+          <div className="space-y-2 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4 lg:col-span-5">
+            <h2 className="mb-2 text-sm font-semibold text-white">Root-Cause Mismatch Clusters</h2>
+            {clusters.length === 0 && (
+              <p className="py-12 text-center text-xs text-slate-500">No mismatch clusters recorded. Run a shadow traffic batch with parity flags off to inspect diffs.</p>
+            )}
+            {clusters.map((c) => {
+              const active = selectedCluster?.signature === c.signature;
+              return (
+                <button
+                  key={c.signature}
+                  type="button"
+                  onClick={() => {
+                    setSelectedSig(c.signature);
+                    setGeneratedTest(null);
+                  }}
+                  className={`w-full cursor-pointer rounded-xl border p-3 text-left transition ${
+                    active ? 'border-cyan-500/50 bg-cyan-500/10' : 'border-slate-800 bg-slate-950/70 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold text-white">{c.category}</span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium uppercase ${
+                        c.status === 'open'
+                          ? 'bg-rose-500/15 text-rose-300'
+                          : c.status === 'fixed'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-amber-500/15 text-amber-300'
+                      }`}
+                    >
+                      {c.status}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-xs text-slate-300">{c.label}</div>
+                  <div className="mt-2 flex justify-between font-mono text-[11px] text-slate-400">
+                    <span>{c.occurrence_count} occurrences</span>
+                    <span className="text-amber-300">{fmtUSD(c.total_drift_cents)} drift</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5 lg:col-span-7">
+            {!selectedCluster ? (
+              <p className="py-16 text-center text-xs text-slate-500">Select a cluster to inspect JSONPath diffs and generate a Go regression test.</p>
+            ) : (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-semibold text-white">{selectedCluster.label}</h3>
+                    <div className="font-mono text-[11px] text-cyan-300">
+                      {selectedCluster.signature} · {selectedCluster.occurrence_count} hits · {fmtUSD(selectedCluster.total_drift_cents)} total drift
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void setClusterStatus(selectedCluster.signature, 'fixed')}
+                      className="cursor-pointer rounded-lg bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/25"
+                    >
+                      Mark Fixed
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void setClusterStatus(selectedCluster.signature, 'accepted')}
+                      className="cursor-pointer rounded-lg bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25"
+                    >
+                      Accept Drift
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void generateTest(selectedCluster.signature)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-cyan-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-cyan-400"
+                    >
+                      <FileCode2 className="h-3.5 w-3.5" />
+                      Generate Go Test
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto rounded-xl border border-slate-800">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-950 text-[11px] text-slate-400">
+                      <tr>
+                        <th className="px-3 py-2">JSONPath</th>
+                        <th className="px-3 py-2">Kind</th>
+                        <th className="px-3 py-2">Legacy</th>
+                        <th className="px-3 py-2">Modern</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80 font-mono text-[11px]">
+                      {parsedDiffs.map((d, i) => (
+                        <tr key={i}>
+                          <td className="px-3 py-2 text-white">{d.path}</td>
+                          <td className="px-3 py-2 text-cyan-300">{d.kind}</td>
+                          <td className="px-3 py-2 text-rose-300">{JSON.stringify(d.legacy)}</td>
+                          <td className="px-3 py-2 text-emerald-300">{JSON.stringify(d.modern)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-xs font-semibold text-slate-300">Redacted Captured Request (PII Masked)</div>
+                  <pre className="max-h-40 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[10px] text-slate-300">
+                    {selectedCluster.sample_req_json}
+                  </pre>
+                </div>
+
+                {generatedTest && (
+                  <div className="space-y-2 rounded-xl border border-cyan-500/35 bg-cyan-500/5 p-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="inline-flex items-center gap-1.5 font-mono text-cyan-200">
+                        <Code2 className="h-3.5 w-3.5" />
+                        {generatedTest.filename}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(generatedTest.code);
+                          flash('ok', `Copied ${generatedTest.filename} to clipboard.`);
+                        }}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded border border-cyan-500/40 px-2 py-0.5 text-[11px] text-cyan-200 hover:bg-cyan-500/15"
+                      >
+                        <Copy className="h-3 w-3" /> Copy
+                      </button>
+                    </div>
+                    <pre className="max-h-64 overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[10px] text-emerald-200">
+                      {generatedTest.code}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 3. Backfill & Checksums */}
+      {tab === 'backfill' && (
+        <div className="space-y-5">
+          <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Resumable Chunked Historical Backfill ({histTotal} Records)</h2>
+                <p className="text-xs text-slate-400">
+                  Streams chunks in cursor order, persists progress after each 100-row chunk, and verifies exact integer-cent totals + SHA-256 checksums.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void runBackfill(4)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-60"
+                >
+                  <PauseCircle className="h-3.5 w-3.5" />
+                  Run 4 Chunks (Simulate Pause)
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void runBackfill(0)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-60"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  {backfillJob?.status === 'paused' ? 'Resume to Completion' : 'Run Full Backfill'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void resetBackfill()}
+                  className="cursor-pointer rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-300"
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
+
+            {backfillJob && (
+              <div className="mt-5 space-y-4">
+                <div>
+                  <div className="mb-1 flex justify-between text-xs">
+                    <span className="font-mono text-slate-300">
+                      {backfillJob.processed_rows} / {backfillJob.total_rows} rows (cursor={backfillJob.cursor_seq}) · {backfillJob.duration_ms.toFixed(1)} ms
+                    </span>
+                    <span className="font-mono font-semibold text-cyan-300">{bfPct}%</span>
+                  </div>
+                  <div className="h-3 overflow-hidden rounded-full bg-slate-950">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        backfillJob.status === 'completed'
+                          ? 'bg-emerald-400'
+                          : backfillJob.status === 'failed_checksum'
+                            ? 'bg-rose-500'
+                            : 'bg-cyan-400'
+                      }`}
+                      style={{ width: `${bfPct}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 text-xs">
+                    <div className="text-slate-400">Legacy Roll-Up Total / SHA-256</div>
+                    <div className="mt-1 font-mono text-base font-semibold text-white">{fmtUSD(backfillJob.legacy_sum_cents)}</div>
+                    <div className="font-mono text-[11px] text-slate-400">{backfillJob.legacy_sha256 || '—'}</div>
+                  </div>
+                  <div className={`rounded-xl border p-3.5 text-xs ${backfillJob.legacy_sha256 && backfillJob.legacy_sha256 === backfillJob.modern_sha256 ? 'border-emerald-500/35 bg-emerald-500/5' : 'border-rose-500/35 bg-rose-500/5'}`}>
+                    <div className="text-slate-400">Modern Roll-Up Total / SHA-256</div>
+                    <div className="mt-1 font-mono text-base font-semibold text-white">{fmtUSD(backfillJob.modern_sum_cents)}</div>
+                    <div className="font-mono text-[11px] text-slate-300">{backfillJob.modern_sha256 || '—'}</div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-slate-800/80 bg-slate-900/60">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950 text-[11px] text-slate-400">
+                <tr>
+                  <th className="px-4 py-2.5">Chunk</th>
+                  <th className="px-4 py-2.5">Seq Range</th>
+                  <th className="px-4 py-2.5">Mismatches</th>
+                  <th className="px-4 py-2.5 text-right">Legacy Sum</th>
+                  <th className="px-4 py-2.5 text-right">Modern Sum</th>
+                  <th className="px-4 py-2.5">Legacy SHA</th>
+                  <th className="px-4 py-2.5">Modern SHA</th>
+                  <th className="px-4 py-2.5">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80 font-mono text-[11px]">
+                {backfillChunks.length === 0 && (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-8 text-center font-sans text-xs text-slate-500">No chunks processed yet.</td>
+                  </tr>
+                )}
+                {backfillChunks.map((ch) => (
+                  <tr key={ch.chunk_index}>
+                    <td className="px-4 py-2 text-white">#{ch.chunk_index}</td>
+                    <td className="px-4 py-2 text-slate-300">{ch.start_seq}–{ch.end_seq}</td>
+                    <td className={`px-4 py-2 ${ch.mismatch_count > 0 ? 'text-rose-300' : 'text-emerald-300'}`}>{ch.mismatch_count}</td>
+                    <td className="px-4 py-2 text-right text-slate-300">{fmtUSD(ch.legacy_sum_cents)}</td>
+                    <td className="px-4 py-2 text-right text-slate-200">{fmtUSD(ch.modern_sum_cents)}</td>
+                    <td className="px-4 py-2 text-slate-400">{ch.legacy_checksum}</td>
+                    <td className="px-4 py-2 text-slate-400">{ch.modern_checksum}</td>
+                    <td className="px-4 py-2">
+                      <span className={`rounded px-1.5 py-0.5 text-[10px] uppercase ${ch.status === 'match' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}`}>
+                        {ch.status}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* 4. Equivalence Rules */}
+      {tab === 'rules' && (
+        <div className="max-w-3xl space-y-4 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-6">
+          <h2 className="text-sm font-semibold text-white">Equivalence Comparator &amp; Canary SLA Policy</h2>
+          <div className="grid gap-4 sm:grid-cols-2 text-xs">
+            <label className="space-y-1 sm:col-span-2">
+              <span className="text-slate-300">Ignored JSONPaths (comma-separated)</span>
+              <input
+                value={ignorePathsText}
+                onChange={(e) => setIgnorePathsText(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100"
+              />
+            </label>
+            <label className="space-y-1 sm:col-span-2">
+              <span className="text-slate-300">Unordered Array Paths</span>
+              <input
+                value={unorderedText}
+                onChange={(e) => setUnorderedText(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-300">Numeric Tolerance (cents)</span>
+              <input
+                type="number"
+                min={0}
+                value={toleranceCents}
+                onChange={(e) => setToleranceCents(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-300">Max Mismatch SLA (%)</span>
+              <input
+                type="number"
+                step={0.5}
+                min={0}
+                max={100}
+                value={slaPct}
+                onChange={(e) => setSlaPct(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-300">Circuit Breaker Window (txns)</span>
+              <input
+                type="number"
+                min={5}
+                max={500}
+                value={breakerWindow}
+                onChange={(e) => setBreakerWindow(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-300">Shadow Sample Rate (%)</span>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={sampleRatePct}
+                onChange={(e) => setSampleRatePct(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 sm:col-span-2">
+              <span className="text-slate-200">Treat <span className="font-mono">null</span> equal to empty string <span className="font-mono">&quot;&quot;</span></span>
+              <input type="checkbox" checked={nullEqEmpty} onChange={(e) => setNullEqEmpty(e.target.checked)} className="h-4 w-4 accent-cyan-400" />
+            </label>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void saveRules()}
+            className="cursor-pointer rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+          >
+            Save Rules &amp; SLA
+          </button>
+        </div>
+      )}
+
+      {/* 5. Audit Log */}
+      {tab === 'audit' && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-white">Immutable Migration &amp; Cutover Audit Ledger</h2>
+            <button
+              type="button"
+              onClick={() => void apiDownload('/api/export/audit.csv', 'migration_audit.csv')}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export CSV
+            </button>
+          </div>
+          <div className="overflow-x-auto rounded-2xl border border-slate-800/80 bg-slate-900/60">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950 text-[11px] text-slate-400">
+                <tr>
+                  <th className="px-4 py-2.5">Time</th>
+                  <th className="px-4 py-2.5">Event</th>
+                  <th className="px-4 py-2.5">Actor</th>
+                  <th className="px-4 py-2.5">Transition</th>
+                  <th className="px-4 py-2.5">Note</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80 text-[11px]">
+                {audit.map((a) => (
+                  <tr key={a.id}>
+                    <td className="whitespace-nowrap px-4 py-2.5 text-slate-400">{fmtTime(a.created_at)}</td>
+                    <td className="px-4 py-2.5 font-mono text-cyan-300">{a.event_type}</td>
+                    <td className="px-4 py-2.5 text-slate-200">{a.actor}</td>
+                    <td className="px-4 py-2.5 font-mono text-slate-300">{a.from_state || '—'} → {a.to_state || '—'}</td>
+                    <td className="max-w-md truncate px-4 py-2.5 text-slate-300">{a.note}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* 6. Metrics & Proxy API */}
+      {tab === 'metrics' && (
+        <div className="grid gap-5 lg:grid-cols-2">
+          <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
+            <h2 className="text-sm font-semibold text-white">Live Prometheus Exposition (<span className="font-mono">/metrics</span>)</h2>
+            <pre className="max-h-[460px] overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[10px] text-emerald-200">
+              {promText || 'Loading metrics…'}
+            </pre>
+          </div>
+          <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5 text-xs text-slate-300">
+            <h2 className="text-sm font-semibold text-white">Live Shadow Proxy Endpoint</h2>
+            <p>Send real billing quote requests through <span className="font-mono text-cyan-300">POST /v1/billing/quote</span>. Set <span className="font-mono">LEGACY_UPSTREAM_URL</span> and <span className="font-mono">MODERN_UPSTREAM_URL</span> to proxy external HTTP microservices.</p>
+            <pre className="overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[10px] text-slate-200">{`curl -X POST ${window.location.origin}/v1/billing/quote \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "customer_id": "cust-enterprise-42",
+    "region": "EU-CENTRAL",
+    "timezone": "Europe/Berlin",
+    "currency": "EUR",
+    "fx_rate_micros": 1084327,
+    "promo_codes": ["LAUNCH10", "VIP15"],
+    "lines": [
+      {"sku": "SEAT-ENT", "quantity": 3, "unit_price_cents": 4950, "tax_rate_bps": 1900}
+    ]
+  }'`}</pre>
+            <p className="text-[11px] text-slate-400">Response header <span className="font-mono">X-Served-By-Engine</span> reveals whether <span className="font-mono">legacy</span> or <span className="font-mono">modern</span> served the primary response while the alternate ran asynchronously.</p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Kpi({ label, value, sub, accent }: { label: string; value: string; sub?: string; accent?: string }) {
+  return (
+    <div className="rounded-xl border border-slate-800/80 bg-slate-900/60 p-3.5">
+      <div className="text-[11px] font-medium text-slate-400">{label}</div>
+      <div className={`mt-1 text-lg font-semibold tracking-tight ${accent || 'text-white'}`}>{value}</div>
+      {sub && <div className="mt-0.5 text-[10px] text-slate-500">{sub}</div>}
+    </div>
+  );
+}
