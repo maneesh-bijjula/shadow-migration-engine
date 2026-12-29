@@ -6,6 +6,7 @@ export interface ParityFlags {
   match_fx_truncation: boolean;
   match_line_tax_rounding: boolean;
   inject_v2_regression: boolean;
+  inject_v2_latency_ms: number;
 }
 
 export interface EquivalenceRules {
@@ -20,6 +21,8 @@ export interface MigrationState {
   canary_pct: number;
   sample_rate_pct: number;
   max_mismatch_rate_pct: number;
+  max_error_rate_pct: number;
+  max_p95_ratio: number;
   breaker_window: number;
   breaker_tripped: boolean;
   breaker_reason: string;
@@ -143,5 +146,49 @@ export interface AuditLogItem {
   from_state: string;
   to_state: string;
   note: string;
+  created_at: string;
+}
+
+export interface CohortStats {
+  key: string;
+  total: number;
+  matched: number;
+  mismatched: number;
+  match_rate_pct: number;
+  drift_cents: number;
+}
+
+export interface AnalyticsSnapshot {
+  by_region: CohortStats[];
+  by_currency: CohortStats[];
+  latency: {
+    legacy_p50_ms: number;
+    legacy_p95_ms: number;
+    legacy_p99_ms: number;
+    modern_p50_ms: number;
+    modern_p95_ms: number;
+    modern_p99_ms: number;
+    p95_ratio: number;
+    error_count: number;
+    error_pct: number;
+  };
+  series: Array<{
+    label: string;
+    total: number;
+    mismatched: number;
+    match_rate_pct: number;
+    drift_cents: number;
+  }>;
+}
+
+export interface WebhookDelivery {
+  id: string;
+  event_type: string;
+  target_url: string;
+  signature_sha256: string;
+  payload_json: string;
+  status: string;
+  attempts: number;
+  last_error: string;
   created_at: string;
 }

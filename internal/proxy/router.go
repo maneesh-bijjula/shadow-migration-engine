@@ -16,6 +16,7 @@ import (
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/diff"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/engines"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/metrics"
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/notify"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/store"
 )
 
@@ -39,6 +40,7 @@ type Router struct {
 	closed     atomic.Bool
 	breakerMu  sync.Mutex
 	logger     *slog.Logger
+	notifier   *notify.Dispatcher
 	sampleSeq  atomic.Uint64
 }
 
@@ -68,6 +70,11 @@ func (r *Router) SetHTTPClient(client *http.Client) {
 	if client != nil {
 		r.httpClient = client
 	}
+}
+
+// SetNotifier attaches an outbound HMAC-SHA256 webhook dispatcher for breaker alerts.
+func (r *Router) SetNotifier(n *notify.Dispatcher) {
+	r.notifier = n
 }
 
 // Shutdown drains queued shadow comparisons up to ctx deadline without blocking forever.
@@ -241,28 +248,50 @@ func (r *Router) ExecuteBatchSync(ctx context.Context, reqs []engines.QuoteReque
 func (r *Router) compareAndRecord(ctx context.Context, task shadowTask) (bool, bool) {
 	var legacyResp, modernResp engines.QuoteResponse
 	var err error
+	legacyLatMS := task.primaryLatMS
+	modernLatMS := task.primaryLatMS
+	modernErr := false
 
+	tAlt := time.Now()
 	if task.primaryEng == "legacy" {
 		legacyResp = task.primaryResp
 		modernResp, err = r.callModern(ctx, task.req, task.state.ParityFlags)
+		modernLatMS = float64(time.Since(tAlt).Microseconds()) / 1000.0
+		if err != nil {
+			modernErr = true
+		}
 	} else {
 		modernResp = task.primaryResp
 		legacyResp, err = r.callLegacy(ctx, task.req)
+		legacyLatMS = float64(time.Since(tAlt).Microseconds()) / 1000.0
 	}
-	if err != nil {
+	if err != nil && !modernErr {
 		if r.logger != nil {
 			r.logger.Warn("shadow_call_failed", "request_id", task.req.RequestID, "error", err.Error())
 		}
 		return false, false
 	}
 
-	cmp := diff.CompareResponses(legacyResp, modernResp, task.state.Rules)
+	var cmp diff.ComparisonResult
+	if modernErr {
+		cmp = diff.ComparisonResult{
+			Matched:          false,
+			ClusterSignature: "sig-modern-err",
+			ClusterLabel:     "Modern Engine Timeout / Error",
+			Category:         "modern_upstream_error",
+			DollarDriftCents: legacyResp.SettledUSDCents,
+		}
+	} else {
+		cmp = diff.CompareResponses(legacyResp, modernResp, task.state.Rules)
+	}
 	r.metrics.RecordDiff(cmp.Matched, cmp.Category)
 
 	redacted := diff.RedactRequest(task.req)
 	rec := store.ShadowRecord{
 		RequestID:        task.req.RequestID,
 		CustomerID:       task.req.CustomerID,
+		Region:           task.req.Region,
+		Currency:         task.req.Currency,
 		ServedEngine:     task.primaryEng,
 		Matched:          cmp.Matched,
 		ClusterSignature: cmp.ClusterSignature,
@@ -272,7 +301,9 @@ func (r *Router) compareAndRecord(ctx context.Context, task shadowTask) (bool, b
 		ModernTotalCents: modernResp.TotalCents,
 		LegacyUSDCents:   legacyResp.SettledUSDCents,
 		ModernUSDCents:   modernResp.SettledUSDCents,
-		LatencyMS:        task.primaryLatMS,
+		LatencyMS:        legacyLatMS,
+		ModernLatencyMS:  modernLatMS,
+		ModernError:      modernErr,
 	}
 	if err := r.store.RecordShadowOutcome(ctx, rec, cmp, redacted, legacyResp, modernResp); err != nil {
 		if r.logger != nil {
@@ -282,7 +313,7 @@ func (r *Router) compareAndRecord(ctx context.Context, task shadowTask) (bool, b
 	}
 
 	tripped := false
-	if !cmp.Matched && task.state.Stage != store.StageShadow {
+	if task.state.Stage != store.StageShadow && (!cmp.Matched || (task.state.ParityFlags.InjectV2LatencyMS > 0 && modernLatMS > 50)) {
 		tripped = r.evaluateCircuitBreaker(ctx)
 	}
 	return cmp.Matched, tripped
@@ -311,12 +342,26 @@ func (r *Router) evaluateCircuitBreaker(ctx context.Context) bool {
 			return nil
 		}
 		rate = (float64(sum.RecentMismatched) / float64(sum.RecentTotal)) * 100.0
-		if rate <= st.MaxMismatchRatePct {
+		recentTotal = sum.RecentTotal
+
+		if rate > st.MaxMismatchRatePct {
+			reason = fmt.Sprintf("Auto-rollback tripped: %.1f%% mismatch rate over last %d requests exceeded %.1f%% SLA.", rate, sum.RecentTotal, st.MaxMismatchRatePct)
+		} else if recent, err := r.store.ListRecentShadow(ctx, win); err == nil && len(recent) >= win {
+			var slowCount int
+			for _, rec := range recent {
+				if rec.ModernLatencyMS > 50.0 {
+					slowCount++
+				}
+			}
+			if float64(slowCount)/float64(len(recent)) > 0.5 && st.MaxP95Ratio > 0 {
+				reason = fmt.Sprintf("Auto-rollback tripped: latency SLA breach (%d/%d recent modern calls > 50ms).", slowCount, len(recent))
+			}
+		}
+		if reason == "" {
 			return nil
 		}
-		recentTotal = sum.RecentTotal
+
 		prevStage = st.Stage
-		reason = fmt.Sprintf("Auto-rollback tripped: %.1f%% mismatch rate over last %d requests exceeded %.1f%% SLA.", rate, sum.RecentTotal, st.MaxMismatchRatePct)
 		st.Stage = store.StageShadow
 		st.CanaryPct = 0
 		st.BreakerTripped = true
@@ -329,8 +374,17 @@ func (r *Router) evaluateCircuitBreaker(ctx context.Context) bool {
 	}
 	_ = r.store.AppendAudit(ctx, "circuit_breaker_trip", "circuit-breaker", prevStage, store.StageShadow, reason)
 	r.metrics.RecordBreakerTrip()
+	if r.notifier != nil {
+		r.notifier.Emit(ctx, "circuit_breaker_trip", map[string]any{
+			"from_stage":   prevStage,
+			"to_stage":     store.StageShadow,
+			"mismatch_pct": rate,
+			"window":       recentTotal,
+			"reason":       reason,
+		})
+	}
 	if r.logger != nil {
-		r.logger.Error("circuit_breaker_tripped", "from_stage", prevStage, "mismatch_pct", rate, "window", recentTotal)
+		r.logger.Error("circuit_breaker_tripped", "from_stage", prevStage, "mismatch_pct", rate, "window", recentTotal, "reason", reason)
 	}
 	return true
 }

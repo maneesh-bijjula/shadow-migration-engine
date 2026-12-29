@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { apiDownload, apiFetch } from './api';
 import type {
+  AnalyticsSnapshot,
   AuditLogItem,
   BackfillChunk,
   BackfillJob,
@@ -30,6 +31,7 @@ import type {
   FieldDiff,
   OverviewData,
   ParityFlags,
+  WebhookDelivery,
 } from './types';
 
 type Tab = 'cutover' | 'clusters' | 'backfill' | 'rules' | 'audit' | 'metrics';
@@ -80,6 +82,8 @@ export default function App() {
   const [histTotal, setHistTotal] = useState(1000);
 
   const [audit, setAudit] = useState<AuditLogItem[]>([]);
+  const [analytics, setAnalytics] = useState<AnalyticsSnapshot | null>(null);
+  const [webhooks, setWebhooks] = useState<WebhookDelivery[]>([]);
   const [promText, setPromText] = useState('');
 
   // Editable rules draft
@@ -100,11 +104,13 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ov, cl, bf, aud] = await Promise.all([
+      const [ov, cl, bf, aud, an, wh] = await Promise.all([
         apiFetch<OverviewData>('/api/overview'),
         apiFetch<{ items: DiffCluster[] }>('/api/clusters'),
         apiFetch<{ total_historical_records: number; job: BackfillJob | null; chunks: BackfillChunk[] }>('/api/backfill'),
         apiFetch<{ items: AuditLogItem[] }>('/api/audit'),
+        apiFetch<AnalyticsSnapshot>('/api/analytics'),
+        apiFetch<{ items: WebhookDelivery[] }>('/api/webhooks'),
       ]);
       setOverview(ov);
       setClusters(cl.items);
@@ -113,6 +119,8 @@ export default function App() {
       setBackfillJob(bf.job);
       setBackfillChunks(bf.chunks);
       setAudit(aud.items);
+      setAnalytics(an);
+      setWebhooks(wh.items);
 
       if (!rulesInitialized) {
         setIgnorePathsText((ov.state.rules.ignore_paths || []).join(', '));
@@ -280,6 +288,37 @@ export default function App() {
       setGeneratedTest({ filename: res.filename, code: res.code });
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Failed to generate Go test');
+    }
+  };
+
+  const replayCluster = async (sig: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ matched: boolean; status: string }>(`/api/clusters/${sig}/replay`, { method: 'POST' });
+      flash(
+        res.matched ? 'ok' : 'err',
+        res.matched ? `Cluster ${sig} replayed CLEAN under current flags — marked fixed!` : `Cluster ${sig} still diverges under current parity flags.`
+      );
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Replay failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reevaluateAllClusters = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ checked: number; fixed: number; still_open: number }>('/api/clusters/reevaluate', { method: 'POST' });
+      flash('ok', `Re-evaluated ${res.checked} open clusters: ${res.fixed} auto-marked fixed, ${res.still_open} still open.`);
+      await refreshAll();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Re-evaluation failed');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -571,6 +610,7 @@ export default function App() {
                         match_fx_truncation: true,
                         match_line_tax_rounding: true,
                         inject_v2_regression: false,
+                        inject_v2_latency_ms: 0,
                       },
                       'Enabled all legacy parity compatibility flags.'
                     )
@@ -618,6 +658,23 @@ export default function App() {
                       )
                     }
                     className="h-4 w-4 accent-rose-500"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs">
+                  <div>
+                    <div className="font-semibold text-amber-200">Inject v2 Latency Spike (+80ms)</div>
+                    <div className="text-[11px] text-amber-200/80">Simulates performance regression on mathematically identical responses.</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={st.parity_flags.inject_v2_latency_ms > 0}
+                    onChange={(e) =>
+                      void updateParity(
+                        { ...st.parity_flags, inject_v2_latency_ms: e.target.checked ? 80 : 0 },
+                        e.target.checked ? 'Injected +80ms latency spike on modern engine.' : 'Cleared latency spike.'
+                      )
+                    }
+                    className="h-4 w-4 accent-amber-400"
                   />
                 </label>
               </div>
@@ -690,7 +747,19 @@ export default function App() {
       {tab === 'clusters' && (
         <div className="grid gap-5 lg:grid-cols-12">
           <div className="space-y-2 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4 lg:col-span-5">
-            <h2 className="mb-2 text-sm font-semibold text-white">Root-Cause Mismatch Clusters</h2>
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">Root-Cause Mismatch Clusters</h2>
+              {clusters.some((c) => c.status === 'open') && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void reevaluateAllClusters()}
+                  className="cursor-pointer rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-60"
+                >
+                  Re-verify All Open
+                </button>
+              )}
+            </div>
             {clusters.length === 0 && (
               <p className="py-12 text-center text-xs text-slate-500">No mismatch clusters recorded. Run a shadow traffic batch with parity flags off to inspect diffs.</p>
             )}
@@ -758,6 +827,15 @@ export default function App() {
                       className="cursor-pointer rounded-lg bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25"
                     >
                       Accept Drift
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void replayCluster(selectedCluster.signature)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20"
+                    >
+                      <Play className="h-3 w-3 fill-current" />
+                      Replay
                     </button>
                     <button
                       type="button"
@@ -1053,7 +1131,47 @@ export default function App() {
 
       {/* 5. Audit Log */}
       {tab === 'audit' && (
-        <div className="space-y-4">
+        <div className="space-y-5">
+          {/* Signed Alert Webhooks */}
+          <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
+            <h2 className="text-sm font-semibold text-white">Signed Incident Alert Webhooks (HMAC-SHA256)</h2>
+            <div className="overflow-x-auto rounded-xl border border-slate-800">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-950 text-[11px] text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2">Time</th>
+                    <th className="px-3 py-2">Event</th>
+                    <th className="px-3 py-2">Status</th>
+                    <th className="px-3 py-2">Signature</th>
+                    <th className="px-3 py-2">Target</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80 font-mono text-[11px]">
+                  {webhooks.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="px-3 py-4 text-center font-sans text-xs text-slate-500">
+                        Advance a cutover stage, roll back, or trip the circuit breaker to emit signed webhook alerts.
+                      </td>
+                    </tr>
+                  )}
+                  {webhooks.map((w) => (
+                    <tr key={w.id}>
+                      <td className="px-3 py-2 text-slate-400 whitespace-nowrap">{fmtTime(w.created_at)}</td>
+                      <td className="px-3 py-2 text-cyan-300">{w.event_type}</td>
+                      <td className="px-3 py-2">
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] ${w.status === 'delivered' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`}>
+                          {w.status} ({w.attempts}x)
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-slate-300">{w.signature_sha256.slice(0, 22)}…</td>
+                      <td className="px-3 py-2 text-slate-400">{w.target_url}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-white">Immutable Migration &amp; Cutover Audit Ledger</h2>
             <button
@@ -1092,9 +1210,88 @@ export default function App() {
         </div>
       )}
 
-      {/* 6. Metrics & Proxy API */}
+      {/* 6. Metrics, Cohort Analytics & Proxy API */}
       {tab === 'metrics' && (
-        <div className="grid gap-5 lg:grid-cols-2">
+        <div className="space-y-5">
+          {analytics && (
+            <div className="grid gap-5 lg:grid-cols-12">
+              <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5 lg:col-span-5">
+                <h2 className="text-sm font-semibold text-white">Latency Parity (Legacy vs Modern)</h2>
+                <div className="grid grid-cols-3 gap-2 text-center font-mono text-xs">
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
+                    <div className="text-[10px] text-slate-400">p50</div>
+                    <div className="mt-1 text-slate-300">L {analytics.latency.legacy_p50_ms}ms</div>
+                    <div className="text-cyan-300">M {analytics.latency.modern_p50_ms}ms</div>
+                  </div>
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
+                    <div className="text-[10px] text-slate-400">p95</div>
+                    <div className="mt-1 text-slate-300">L {analytics.latency.legacy_p95_ms}ms</div>
+                    <div className="text-cyan-300">M {analytics.latency.modern_p95_ms}ms</div>
+                  </div>
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
+                    <div className="text-[10px] text-slate-400">p99</div>
+                    <div className="mt-1 text-slate-300">L {analytics.latency.legacy_p99_ms}ms</div>
+                    <div className="text-cyan-300">M {analytics.latency.modern_p99_ms}ms</div>
+                  </div>
+                </div>
+                <div className="flex justify-between text-[11px] text-slate-400">
+                  <span>p95 Ratio: <span className="font-mono text-white">{analytics.latency.p95_ratio}×</span></span>
+                  <span>Modern Error Rate: <span className={`font-mono ${analytics.latency.error_pct > 0 ? 'text-rose-300' : 'text-emerald-300'}`}>{analytics.latency.error_pct}%</span></span>
+                </div>
+                {analytics.series && analytics.series.length > 0 && (
+                  <div className="space-y-1.5 pt-2">
+                    <div className="text-[11px] text-slate-400">Chronological Parity Rate Trend</div>
+                    <div className="flex h-20 items-end gap-1 rounded-xl border border-slate-800 bg-slate-950 p-2">
+                      {analytics.series.map((pt, i) => (
+                        <div key={i} title={`${pt.label}: ${pt.match_rate_pct}% match (${fmtUSD(pt.drift_cents)} drift)`} className="flex flex-1 flex-col items-center justify-end h-full">
+                          <div
+                            className={`w-full rounded-t ${pt.match_rate_pct >= 95 ? 'bg-emerald-400' : pt.match_rate_pct >= 60 ? 'bg-cyan-400' : 'bg-amber-400'}`}
+                            style={{ height: `${Math.max(8, pt.match_rate_pct)}%` }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5 lg:col-span-7">
+                <h2 className="text-sm font-semibold text-white">Cohort Drift Breakdown (Region &amp; Currency)</h2>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <div className="mb-1.5 text-[11px] text-slate-400">By Region</div>
+                    <div className="space-y-1.5 text-xs">
+                      {analytics.by_region.map((c) => (
+                        <div key={c.key} className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
+                          <div className="flex justify-between font-mono text-[11px]">
+                            <span className="text-white">{c.key}</span>
+                            <span className="text-amber-300">{fmtUSD(c.drift_cents)}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-400">{c.match_rate_pct}% match · {c.mismatched}/{c.total} diff</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="mb-1.5 text-[11px] text-slate-400">By Currency</div>
+                    <div className="space-y-1.5 text-xs">
+                      {analytics.by_currency.map((c) => (
+                        <div key={c.key} className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
+                          <div className="flex justify-between font-mono text-[11px]">
+                            <span className="text-white">{c.key}</span>
+                            <span className="text-amber-300">{fmtUSD(c.drift_cents)}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-400">{c.match_rate_pct}% match · {c.mismatched}/{c.total} diff</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="grid gap-5 lg:grid-cols-2">
           <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
             <h2 className="text-sm font-semibold text-white">Live Prometheus Exposition (<span className="font-mono">/metrics</span>)</h2>
             <pre className="max-h-[460px] overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[10px] text-emerald-200">
@@ -1118,6 +1315,7 @@ export default function App() {
     ]
   }'`}</pre>
             <p className="text-[11px] text-slate-400">Response header <span className="font-mono">X-Served-By-Engine</span> reveals whether <span className="font-mono">legacy</span> or <span className="font-mono">modern</span> served the primary response while the alternate ran asynchronously.</p>
+          </div>
           </div>
         </div>
       )}
