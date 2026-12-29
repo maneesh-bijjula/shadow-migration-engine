@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +47,8 @@ type MigrationState struct {
 	CanaryPct          int                   `json:"canary_pct"`
 	SampleRatePct      int                   `json:"sample_rate_pct"`
 	MaxMismatchRatePct float64               `json:"max_mismatch_rate_pct"`
+	MaxErrorRatePct    float64               `json:"max_error_rate_pct"`
+	MaxP95Ratio        float64               `json:"max_p95_ratio"`
 	BreakerWindow      int                   `json:"breaker_window"`
 	BreakerTripped     bool                  `json:"breaker_tripped"`
 	BreakerReason      string                `json:"breaker_reason"`
@@ -69,20 +73,72 @@ type DiffCluster struct {
 }
 
 type ShadowRecord struct {
-	ID               string `json:"id"`
-	RequestID        string `json:"request_id"`
-	CustomerID       string `json:"customer_id"`
-	ServedEngine     string `json:"served_engine"`
-	Matched          bool   `json:"matched"`
-	ClusterSignature string `json:"cluster_signature"`
-	Category         string `json:"category"`
-	DollarDriftCents int64  `json:"dollar_drift_cents"`
-	LegacyTotalCents int64  `json:"legacy_total_cents"`
-	ModernTotalCents int64  `json:"modern_total_cents"`
-	LegacyUSDCents   int64  `json:"legacy_usd_cents"`
-	ModernUSDCents   int64  `json:"modern_usd_cents"`
+	ID               string  `json:"id"`
+	RequestID        string  `json:"request_id"`
+	CustomerID       string  `json:"customer_id"`
+	Region           string  `json:"region"`
+	Currency         string  `json:"currency"`
+	ServedEngine     string  `json:"served_engine"`
+	Matched          bool    `json:"matched"`
+	ClusterSignature string  `json:"cluster_signature"`
+	Category         string  `json:"category"`
+	DollarDriftCents int64   `json:"dollar_drift_cents"`
+	LegacyTotalCents int64   `json:"legacy_total_cents"`
+	ModernTotalCents int64   `json:"modern_total_cents"`
+	LegacyUSDCents   int64   `json:"legacy_usd_cents"`
+	ModernUSDCents   int64   `json:"modern_usd_cents"`
 	LatencyMS        float64 `json:"latency_ms"`
-	CreatedAt        string `json:"created_at"`
+	ModernLatencyMS  float64 `json:"modern_latency_ms"`
+	ModernError      bool    `json:"modern_error"`
+	CreatedAt        string  `json:"created_at"`
+}
+
+type WebhookDelivery struct {
+	ID              string `json:"id"`
+	EventType       string `json:"event_type"`
+	TargetURL       string `json:"target_url"`
+	SignatureSHA256 string `json:"signature_sha256"`
+	PayloadJSON     string `json:"payload_json"`
+	Status          string `json:"status"`
+	Attempts        int    `json:"attempts"`
+	LastError       string `json:"last_error"`
+	CreatedAt       string `json:"created_at"`
+}
+
+type CohortStats struct {
+	Key          string  `json:"key"`
+	Total        int64   `json:"total"`
+	Matched      int64   `json:"matched"`
+	Mismatched   int64   `json:"mismatched"`
+	MatchRatePct float64 `json:"match_rate_pct"`
+	DriftCents   int64   `json:"drift_cents"`
+}
+
+type LatencySummary struct {
+	LegacyP50MS float64 `json:"legacy_p50_ms"`
+	LegacyP95MS float64 `json:"legacy_p95_ms"`
+	LegacyP99MS float64 `json:"legacy_p99_ms"`
+	ModernP50MS float64 `json:"modern_p50_ms"`
+	ModernP95MS float64 `json:"modern_p95_ms"`
+	ModernP99MS float64 `json:"modern_p99_ms"`
+	P95Ratio    float64 `json:"p95_ratio"`
+	ErrorCount  int64   `json:"error_count"`
+	ErrorPct    float64 `json:"error_pct"`
+}
+
+type ParityBucket struct {
+	Label        string  `json:"label"`
+	Total        int64   `json:"total"`
+	Mismatched   int64   `json:"mismatched"`
+	MatchRatePct float64 `json:"match_rate_pct"`
+	DriftCents   int64   `json:"drift_cents"`
+}
+
+type AnalyticsSnapshot struct {
+	ByRegion   []CohortStats  `json:"by_region"`
+	ByCurrency []CohortStats  `json:"by_currency"`
+	Latency    LatencySummary `json:"latency"`
+	Series     []ParityBucket `json:"series"`
 }
 
 type HistoricalRecord struct {
@@ -294,10 +350,12 @@ func (s *Store) GetState(ctx context.Context) (MigrationState, error) {
 	var flagsRaw, rulesRaw string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT stage, canary_pct, sample_rate_pct, max_mismatch_rate_pct,
+		       max_error_rate_pct, max_p95_ratio,
 		       breaker_window, breaker_tripped, breaker_reason, parity_flags_json, rules_json, updated_at
 		FROM migration_state WHERE id = 1
 	`).Scan(
 		&st.Stage, &st.CanaryPct, &st.SampleRatePct, &st.MaxMismatchRatePct,
+		&st.MaxErrorRatePct, &st.MaxP95Ratio,
 		&st.BreakerWindow, &tripped, &st.BreakerReason, &flagsRaw, &rulesRaw, &st.UpdatedAt,
 	)
 	if err != nil {
@@ -329,10 +387,12 @@ func (s *Store) updateStateLocked(ctx context.Context, st MigrationState) error 
 	_, err := s.db.ExecContext(ctx, s.rebind(`
 		UPDATE migration_state SET
 			stage = ?, canary_pct = ?, sample_rate_pct = ?, max_mismatch_rate_pct = ?,
+			max_error_rate_pct = ?, max_p95_ratio = ?,
 			breaker_window = ?, breaker_tripped = ?, breaker_reason = ?,
 			parity_flags_json = ?, rules_json = ?, updated_at = ?
 		WHERE id = 1
 	`), st.Stage, st.CanaryPct, st.SampleRatePct, st.MaxMismatchRatePct,
+		st.MaxErrorRatePct, st.MaxP95Ratio,
 		st.BreakerWindow, tripped, st.BreakerReason, string(flagsJSON), string(rulesJSON), now)
 	return err
 }
@@ -378,6 +438,13 @@ func (s *Store) RecordShadowOutcome(
 	if rec.Matched {
 		matchedInt = 1
 	}
+	errInt := 0
+	if rec.ModernError {
+		errInt = 1
+	}
+	if rec.Currency == "" {
+		rec.Currency = "USD"
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -385,13 +452,13 @@ func (s *Store) RecordShadowOutcome(
 	}
 	if _, err := tx.ExecContext(ctx, s.rebind(`
 		INSERT INTO shadow_diffs (
-			id, request_id, customer_id, served_engine, matched, cluster_signature, category,
+			id, request_id, customer_id, region, currency, served_engine, matched, cluster_signature, category,
 			dollar_drift_cents, legacy_total_cents, modern_total_cents, legacy_usd_cents, modern_usd_cents,
-			latency_ms, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`), rec.ID, rec.RequestID, rec.CustomerID, rec.ServedEngine, matchedInt, rec.ClusterSignature, rec.Category,
+			latency_ms, modern_latency_ms, modern_error, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), rec.ID, rec.RequestID, rec.CustomerID, rec.Region, rec.Currency, rec.ServedEngine, matchedInt, rec.ClusterSignature, rec.Category,
 		rec.DollarDriftCents, rec.LegacyTotalCents, rec.ModernTotalCents, rec.LegacyUSDCents, rec.ModernUSDCents,
-		rec.LatencyMS, rec.CreatedAt); err != nil {
+		rec.LatencyMS, rec.ModernLatencyMS, errInt, rec.CreatedAt); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
@@ -544,9 +611,9 @@ func (s *Store) ListRecentShadow(ctx context.Context, limit int) ([]ShadowRecord
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx, s.rebind(`
-		SELECT id, request_id, customer_id, served_engine, matched, cluster_signature, category,
+		SELECT id, request_id, customer_id, region, currency, served_engine, matched, cluster_signature, category,
 		       dollar_drift_cents, legacy_total_cents, modern_total_cents, legacy_usd_cents, modern_usd_cents,
-		       latency_ms, created_at
+		       latency_ms, modern_latency_ms, modern_error, created_at
 		FROM shadow_diffs ORDER BY created_at DESC LIMIT ?
 	`), limit)
 	if err != nil {
@@ -556,15 +623,16 @@ func (s *Store) ListRecentShadow(ctx context.Context, limit int) ([]ShadowRecord
 	out := make([]ShadowRecord, 0)
 	for rows.Next() {
 		var r ShadowRecord
-		var matchedInt int
+		var matchedInt, errInt int
 		if err := rows.Scan(
-			&r.ID, &r.RequestID, &r.CustomerID, &r.ServedEngine, &matchedInt, &r.ClusterSignature, &r.Category,
+			&r.ID, &r.RequestID, &r.CustomerID, &r.Region, &r.Currency, &r.ServedEngine, &matchedInt, &r.ClusterSignature, &r.Category,
 			&r.DollarDriftCents, &r.LegacyTotalCents, &r.ModernTotalCents, &r.LegacyUSDCents, &r.ModernUSDCents,
-			&r.LatencyMS, &r.CreatedAt,
+			&r.LatencyMS, &r.ModernLatencyMS, &errInt, &r.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
 		r.Matched = matchedInt != 0
+		r.ModernError = errInt != 0
 		out = append(out, r)
 	}
 	return out, nil
@@ -740,6 +808,209 @@ func (s *Store) ListAuditLogs(ctx context.Context, limit int) ([]AuditLog, error
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+func (s *Store) RecordWebhookDelivery(ctx context.Context, d WebhookDelivery) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if d.ID == "" {
+		d.ID = newID("wh")
+	}
+	if d.CreatedAt == "" {
+		d.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	_, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO webhook_deliveries (
+			id, event_type, target_url, signature_sha256, payload_json, status, attempts, last_error, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), d.ID, d.EventType, d.TargetURL, d.SignatureSHA256, d.PayloadJSON, d.Status, d.Attempts, d.LastError, d.CreatedAt)
+	return err
+}
+
+func (s *Store) ListWebhookDeliveries(ctx context.Context, limit int) ([]WebhookDelivery, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT id, event_type, target_url, signature_sha256, payload_json, status, attempts, last_error, created_at
+		FROM webhook_deliveries ORDER BY created_at DESC LIMIT ?
+	`), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]WebhookDelivery, 0)
+	for rows.Next() {
+		var d WebhookDelivery
+		if err := rows.Scan(&d.ID, &d.EventType, &d.TargetURL, &d.SignatureSHA256, &d.PayloadJSON, &d.Status, &d.Attempts, &d.LastError, &d.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func (s *Store) GetAnalytics(ctx context.Context) (AnalyticsSnapshot, error) {
+	var snap AnalyticsSnapshot
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT region, currency, matched, dollar_drift_cents, latency_ms, modern_latency_ms, modern_error
+		FROM shadow_diffs ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return snap, err
+	}
+	defer rows.Close()
+
+	regMap := make(map[string]*CohortStats)
+	curMap := make(map[string]*CohortStats)
+	var legLats, modLats []float64
+	var errCount int64
+	type ptRaw struct {
+		matched bool
+		drift   int64
+	}
+	var allPts []ptRaw
+
+	for rows.Next() {
+		var reg, cur string
+		var matchedInt, errInt int
+		var drift int64
+		var legMS, modMS float64
+		if err := rows.Scan(&reg, &cur, &matchedInt, &drift, &legMS, &modMS, &errInt); err != nil {
+			return snap, err
+		}
+		if reg == "" {
+			reg = "UNKNOWN"
+		}
+		if cur == "" {
+			cur = "USD"
+		}
+		matched := matchedInt != 0
+		if errInt != 0 {
+			errCount++
+		}
+		legLats = append(legLats, legMS)
+		modLats = append(modLats, modMS)
+		allPts = append(allPts, ptRaw{matched: matched, drift: drift})
+
+		rs := regMap[reg]
+		if rs == nil {
+			rs = &CohortStats{Key: reg}
+			regMap[reg] = rs
+		}
+		rs.Total++
+		rs.DriftCents += drift
+		if matched {
+			rs.Matched++
+		} else {
+			rs.Mismatched++
+		}
+
+		cs := curMap[cur]
+		if cs == nil {
+			cs = &CohortStats{Key: cur}
+			curMap[cur] = cs
+		}
+		cs.Total++
+		cs.DriftCents += drift
+		if matched {
+			cs.Matched++
+		} else {
+			cs.Mismatched++
+		}
+	}
+
+	snap.ByRegion = finalizeCohorts(regMap)
+	snap.ByCurrency = finalizeCohorts(curMap)
+	snap.Latency = LatencySummary{
+		LegacyP50MS: round2(pctFloat(legLats, 50)),
+		LegacyP95MS: round2(pctFloat(legLats, 95)),
+		LegacyP99MS: round2(pctFloat(legLats, 99)),
+		ModernP50MS: round2(pctFloat(modLats, 50)),
+		ModernP95MS: round2(pctFloat(modLats, 95)),
+		ModernP99MS: round2(pctFloat(modLats, 99)),
+		ErrorCount:  errCount,
+	}
+	if len(allPts) > 0 {
+		snap.Latency.ErrorPct = round2((float64(errCount) / float64(len(allPts))) * 100.0)
+	}
+	if snap.Latency.LegacyP95MS > 0.001 {
+		snap.Latency.P95Ratio = round2(snap.Latency.ModernP95MS / snap.Latency.LegacyP95MS)
+	} else {
+		snap.Latency.P95Ratio = 1.0
+	}
+
+	// Build up to 12 chronological buckets for the parity/drift sparkline.
+	n := len(allPts)
+	if n > 0 {
+		numBuckets := 12
+		if n < numBuckets {
+			numBuckets = n
+		}
+		bucketSize := (n + numBuckets - 1) / numBuckets
+		for b := 0; b < n; b += bucketSize {
+			end := b + bucketSize
+			if end > n {
+				end = n
+			}
+			var matched, mismatched, drift int64
+			for _, p := range allPts[b:end] {
+				drift += p.drift
+				if p.matched {
+					matched++
+				} else {
+					mismatched++
+				}
+			}
+			tot := matched + mismatched
+			snap.Series = append(snap.Series, ParityBucket{
+				Label:        fmt.Sprintf("%d-%d", b+1, end),
+				Total:        tot,
+				Mismatched:   mismatched,
+				MatchRatePct: round2((float64(matched) / float64(tot)) * 100.0),
+				DriftCents:   drift,
+			})
+		}
+	}
+	return snap, nil
+}
+
+func finalizeCohorts(m map[string]*CohortStats) []CohortStats {
+	out := make([]CohortStats, 0, len(m))
+	for _, c := range m {
+		if c.Total > 0 {
+			c.MatchRatePct = round2((float64(c.Matched) / float64(c.Total)) * 100.0)
+		}
+		out = append(out, *c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].DriftCents != out[j].DriftCents {
+			return out[i].DriftCents > out[j].DriftCents
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
+func pctFloat(vals []float64, p float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	cp := make([]float64, len(vals))
+	copy(cp, vals)
+	sort.Float64s(cp)
+	idx := int(math.Round((p / 100.0) * float64(len(cp)-1)))
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(cp) {
+		idx = len(cp) - 1
+	}
+	return cp[idx]
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
 }
 
 func NewID(prefix string) string { return newID(prefix) }

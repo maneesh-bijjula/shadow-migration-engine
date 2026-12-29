@@ -15,6 +15,7 @@ import (
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/config"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/engines"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/metrics"
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/notify"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/proxy"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/server"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/store"
@@ -35,7 +36,9 @@ func main() {
 	defer func() { _ = st.Close() }()
 
 	reg := metrics.NewRegistry()
+	notifier := notify.NewDispatcher(cfg, st)
 	router := proxy.NewRouter(cfg, st, reg, logger)
+	router.SetNotifier(notifier)
 	bf := backfill.NewWorker(st, reg)
 
 	// Seed an initial live shadow cohort on empty DB so recruiters land directly on active diff clusters.
@@ -56,6 +59,7 @@ func main() {
 	}
 
 	srv := server.New(cfg, st, router, bf, reg, logger)
+	srv.SetNotifier(notifier)
 
 	httpSrv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Port),

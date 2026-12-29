@@ -9,6 +9,13 @@ import (
 // customer-local timezone cutoffs, clean null semantics, additive promo caps, and rounded FX.
 // ParityFlags allow surgical, config-driven convergence to legacy semantics during rollout.
 func EvaluateModern(req QuoteRequest, flags ParityFlags) QuoteResponse {
+	if flags.InjectV2LatencyMS > 0 {
+		delay := flags.InjectV2LatencyMS
+		if delay > 500 {
+			delay = 500
+		}
+		time.Sleep(time.Duration(delay) * time.Millisecond)
+	}
 	roundFn := roundHalfEven
 	if flags.MatchRoundHalfUp {
 		roundFn = roundHalfUp

@@ -19,6 +19,7 @@ import (
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/diff"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/engines"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/metrics"
+	"github.com/maneesh-bijjula/shadow-migration-engine/internal/notify"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/proxy"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/store"
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/testgen"
@@ -30,6 +31,7 @@ type Server struct {
 	router   *proxy.Router
 	backfill *backfill.Worker
 	metrics  *metrics.Registry
+	notifier *notify.Dispatcher
 	logger   *slog.Logger
 	handler  http.Handler
 	batchSeq int64
@@ -53,8 +55,13 @@ func New(cfg config.Config, st *store.Store, router *proxy.Router, bf *backfill.
 	mux.HandleFunc("POST /api/traffic/batch", s.requireAdmin(s.handleTrafficBatch))
 	mux.HandleFunc("POST /api/traffic/reset", s.requireAdmin(s.handleTrafficReset))
 	mux.HandleFunc("GET /api/clusters", s.handleClusters)
+	mux.HandleFunc("POST /api/clusters/reevaluate", s.requireAdmin(s.handleReevaluateAllClusters))
 	mux.HandleFunc("POST /api/clusters/{sig}/status", s.requireAdmin(s.handleClusterStatus))
+	mux.HandleFunc("POST /api/clusters/{sig}/replay", s.requireAdmin(s.handleClusterReplay))
 	mux.HandleFunc("GET /api/clusters/{sig}/test", s.handleClusterTestGen)
+
+	mux.HandleFunc("GET /api/analytics", s.handleAnalytics)
+	mux.HandleFunc("GET /api/webhooks", s.handleWebhooks)
 
 	mux.HandleFunc("PUT /api/parity", s.requireAdmin(s.handleUpdateParity))
 	mux.HandleFunc("PUT /api/rules", s.requireAdmin(s.handleUpdateRules))
@@ -96,6 +103,10 @@ func New(cfg config.Config, st *store.Store, router *proxy.Router, bf *backfill.
 }
 
 func (s *Server) Handler() http.Handler { return s.handler }
+
+func (s *Server) SetNotifier(n *notify.Dispatcher) {
+	s.notifier = n
+}
 
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +193,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":      "ok",
-		"version":     "1.0.0",
+		"version":     "2.0.0",
 		"db_dialect":  s.store.Dialect(),
 		"proxy_mode":  mode,
 		"admin_gated": s.cfg.AdminAPIKey != "",
@@ -393,6 +404,100 @@ func (s *Server) handleClusterTestGen(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleClusterReplay(w http.ResponseWriter, r *http.Request) {
+	sig := r.PathValue("sig")
+	c, err := s.store.GetCluster(r.Context(), sig)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if c == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "cluster not found"})
+		return
+	}
+	st, err := s.store.GetState(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	var req engines.QuoteRequest
+	var expectedLegacy engines.QuoteResponse
+	if err := json.Unmarshal([]byte(c.SampleReqJSON), &req); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "corrupt sample request JSON"})
+		return
+	}
+	if err := json.Unmarshal([]byte(c.SampleLegacy), &expectedLegacy); err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "corrupt sample legacy JSON"})
+		return
+	}
+	gotModern := engines.EvaluateModern(req, st.ParityFlags)
+	cmp := diff.CompareResponses(expectedLegacy, gotModern, st.Rules)
+	newStatus := c.Status
+	if cmp.Matched && c.Status == "open" {
+		newStatus = "fixed"
+		_ = s.store.SetClusterStatus(r.Context(), sig, "fixed")
+		_ = s.store.AppendAudit(r.Context(), "cluster_auto_fixed", actorFrom(r), "open", "fixed", fmt.Sprintf("Replay of %s matched under current parity flags.", sig))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"signature":  sig,
+		"matched":    cmp.Matched,
+		"status":     newStatus,
+		"field_diffs": cmp.FieldDiffs,
+	})
+}
+
+func (s *Server) handleReevaluateAllClusters(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListClusters(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	st, err := s.store.GetState(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	checked := 0
+	fixed := 0
+	for _, c := range items {
+		if c.Status != "open" {
+			continue
+		}
+		var req engines.QuoteRequest
+		var expectedLegacy engines.QuoteResponse
+		if json.Unmarshal([]byte(c.SampleReqJSON), &req) != nil || json.Unmarshal([]byte(c.SampleLegacy), &expectedLegacy) != nil {
+			continue
+		}
+		checked++
+		gotModern := engines.EvaluateModern(req, st.ParityFlags)
+		if cmp := diff.CompareResponses(expectedLegacy, gotModern, st.Rules); cmp.Matched {
+			fixed++
+			_ = s.store.SetClusterStatus(r.Context(), c.Signature, "fixed")
+		}
+	}
+	_ = s.store.AppendAudit(r.Context(), "clusters_reevaluated", actorFrom(r), fmt.Sprintf("%d open", checked), fmt.Sprintf("%d fixed", fixed),
+		fmt.Sprintf("Replayed %d open clusters against current parity flags; %d resolved to fixed.", checked, fixed))
+	writeJSON(w, http.StatusOK, map[string]int{"checked": checked, "fixed": fixed, "still_open": checked - fixed})
+}
+
+func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
+	snap, err := s.store.GetAnalytics(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleWebhooks(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListWebhookDeliveries(r.Context(), 50)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "target_url": s.cfg.AlertWebhookURL})
+}
+
 func (s *Server) handleUpdateParity(w http.ResponseWriter, r *http.Request) {
 	var flags engines.ParityFlags
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&flags); err != nil {
@@ -418,6 +523,8 @@ func (s *Server) handleUpdateRules(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Rules              diff.EquivalenceRules `json:"rules"`
 		MaxMismatchRatePct *float64              `json:"max_mismatch_rate_pct"`
+		MaxErrorRatePct    *float64              `json:"max_error_rate_pct"`
+		MaxP95Ratio        *float64              `json:"max_p95_ratio"`
 		BreakerWindow      *int                  `json:"breaker_window"`
 		SampleRatePct      *int                  `json:"sample_rate_pct"`
 	}
@@ -433,6 +540,12 @@ func (s *Server) handleUpdateRules(w http.ResponseWriter, r *http.Request) {
 		cur.Rules = body.Rules
 		if body.MaxMismatchRatePct != nil && *body.MaxMismatchRatePct >= 0 && *body.MaxMismatchRatePct <= 100 {
 			cur.MaxMismatchRatePct = *body.MaxMismatchRatePct
+		}
+		if body.MaxErrorRatePct != nil && *body.MaxErrorRatePct >= 0 && *body.MaxErrorRatePct <= 100 {
+			cur.MaxErrorRatePct = *body.MaxErrorRatePct
+		}
+		if body.MaxP95Ratio != nil && *body.MaxP95Ratio >= 1 && *body.MaxP95Ratio <= 20 {
+			cur.MaxP95Ratio = *body.MaxP95Ratio
 		}
 		if body.BreakerWindow != nil && *body.BreakerWindow >= 5 && *body.BreakerWindow <= 500 {
 			cur.BreakerWindow = *body.BreakerWindow
@@ -487,6 +600,9 @@ func (s *Server) handleCutoverAdvance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.AppendAudit(r.Context(), "cutover_advance", actorFrom(r), prev, target, fmt.Sprintf("Advanced live traffic to %s (%d%% modern).", target, st.CanaryPct))
+	if s.notifier != nil {
+		s.notifier.Emit(r.Context(), "cutover_advance", map[string]any{"from_stage": prev, "to_stage": target, "canary_pct": st.CanaryPct})
+	}
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -503,6 +619,9 @@ func (s *Server) handleCutoverRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.AppendAudit(r.Context(), "manual_rollback", actorFrom(r), prev, store.StageShadow, "Emergency manual rollback snapped 100% of traffic back to legacy.")
+	if s.notifier != nil {
+		s.notifier.Emit(r.Context(), "manual_rollback", map[string]any{"from_stage": prev, "to_stage": store.StageShadow})
+	}
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -554,6 +673,15 @@ func (s *Server) handleRunBackfill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chunks, _ := s.store.ListBackfillChunks(r.Context(), job.ID)
+	if job.Status == "failed_checksum" && s.notifier != nil {
+		s.notifier.Emit(r.Context(), "backfill_failed_checksum", map[string]any{
+			"job_id":           job.ID,
+			"processed_rows":   job.ProcessedRows,
+			"mismatched_rows":  job.MismatchedRows,
+			"legacy_sum_cents": job.LegacySumCents,
+			"modern_sum_cents": job.ModernSumCents,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"job": job, "chunks": chunks})
 }
 

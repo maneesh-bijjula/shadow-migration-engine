@@ -108,6 +108,30 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_audit_created ON cutover_audit_logs (created_at DESC)`,
 		},
 	},
+	{
+		version: 2,
+		name:    "v2_latency_error_cohort_and_webhooks",
+		statements: []string{
+			`ALTER TABLE shadow_diffs ADD COLUMN region TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE shadow_diffs ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD'`,
+			`ALTER TABLE shadow_diffs ADD COLUMN modern_latency_ms DOUBLE PRECISION NOT NULL DEFAULT 0`,
+			`ALTER TABLE shadow_diffs ADD COLUMN modern_error INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE migration_state ADD COLUMN max_error_rate_pct DOUBLE PRECISION NOT NULL DEFAULT 1.0`,
+			`ALTER TABLE migration_state ADD COLUMN max_p95_ratio DOUBLE PRECISION NOT NULL DEFAULT 3.0`,
+			`CREATE TABLE IF NOT EXISTS webhook_deliveries (
+				id TEXT PRIMARY KEY,
+				event_type TEXT NOT NULL,
+				target_url TEXT NOT NULL,
+				signature_sha256 TEXT NOT NULL,
+				payload_json TEXT NOT NULL,
+				status TEXT NOT NULL,
+				attempts INTEGER NOT NULL DEFAULT 1,
+				last_error TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_webhook_created ON webhook_deliveries (created_at DESC)`,
+		},
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

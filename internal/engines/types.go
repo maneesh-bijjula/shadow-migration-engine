@@ -14,6 +14,7 @@ type ParityFlags struct {
 	MatchFXTruncation     bool `json:"match_fx_truncation"`
 	MatchLineTaxRounding  bool `json:"match_line_tax_rounding"`
 	InjectV2Regression    bool `json:"inject_v2_regression"`
+	InjectV2LatencyMS     int  `json:"inject_v2_latency_ms"`
 }
 
 func AllParityEnabled() ParityFlags {
