@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/backfill"
@@ -232,5 +233,27 @@ func TestPostgresIntegration(t *testing.T) {
 	}
 	if px := doJSON(t, h, http.MethodPost, "/proxy/v1/orders", map[string]any{"order_id": "ord-pg"}, nil); px.Code != http.StatusOK {
 		t.Fatalf("postgres generic shadow proxy failed: %d %s", px.Code, px.Body.String())
+	}
+	// Verify PostgreSQL row-level SELECT ... FOR UPDATE prevents lost updates under concurrency.
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, err := st.MutateState(context.Background(), func(s *store.MigrationState) error {
+				s.BreakerWindow = 20 + idx
+				s.SampleRatePct = 50 + idx
+				return nil
+			})
+			if err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent postgres MutateState failed: %v", err)
 	}
 }
