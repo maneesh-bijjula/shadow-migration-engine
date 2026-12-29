@@ -84,6 +84,7 @@ export default function App() {
   const [audit, setAudit] = useState<AuditLogItem[]>([]);
   const [analytics, setAnalytics] = useState<AnalyticsSnapshot | null>(null);
   const [webhooks, setWebhooks] = useState<WebhookDelivery[]>([]);
+  const [webhookTarget, setWebhookTarget] = useState('');
   const [promText, setPromText] = useState('');
 
   // Editable rules draft
@@ -92,6 +93,8 @@ export default function App() {
   const [toleranceCents, setToleranceCents] = useState(0);
   const [nullEqEmpty, setNullEqEmpty] = useState(false);
   const [slaPct, setSlaPct] = useState(2.0);
+  const [errorSlaPct, setErrorSlaPct] = useState(1.0);
+  const [maxP95Ratio, setMaxP95Ratio] = useState(3.0);
   const [breakerWindow, setBreakerWindow] = useState(20);
   const [sampleRatePct, setSampleRatePct] = useState(100);
   const [rulesInitialized, setRulesInitialized] = useState(false);
@@ -110,7 +113,7 @@ export default function App() {
         apiFetch<{ total_historical_records: number; job: BackfillJob | null; chunks: BackfillChunk[] }>('/api/backfill'),
         apiFetch<{ items: AuditLogItem[] }>('/api/audit'),
         apiFetch<AnalyticsSnapshot>('/api/analytics'),
-        apiFetch<{ items: WebhookDelivery[] }>('/api/webhooks'),
+        apiFetch<{ items: WebhookDelivery[]; target_url?: string }>('/api/webhooks'),
       ]);
       setOverview(ov);
       setClusters(cl.items);
@@ -121,6 +124,7 @@ export default function App() {
       setAudit(aud.items);
       setAnalytics(an);
       setWebhooks(wh.items);
+      setWebhookTarget(wh.target_url || 'internal://alert-sink');
 
       if (!rulesInitialized) {
         setIgnorePathsText((ov.state.rules.ignore_paths || []).join(', '));
@@ -128,6 +132,8 @@ export default function App() {
         setToleranceCents(ov.state.rules.numeric_tolerance_cents || 0);
         setNullEqEmpty(Boolean(ov.state.rules.treat_null_equal_empty));
         setSlaPct(ov.state.max_mismatch_rate_pct);
+        setErrorSlaPct(ov.state.max_error_rate_pct);
+        setMaxP95Ratio(ov.state.max_p95_ratio);
         setBreakerWindow(ov.state.breaker_window);
         setSampleRatePct(ov.state.sample_rate_pct);
         setRulesInitialized(true);
@@ -298,7 +304,11 @@ export default function App() {
       const res = await apiFetch<{ matched: boolean; status: string }>(`/api/clusters/${sig}/replay`, { method: 'POST' });
       flash(
         res.matched ? 'ok' : 'err',
-        res.matched ? `Cluster ${sig} replayed CLEAN under current flags — marked fixed!` : `Cluster ${sig} still diverges under current parity flags.`
+        res.matched
+          ? res.status === 'fixed'
+            ? `Cluster ${sig} replayed clean under current flags — status is fixed.`
+            : `Cluster ${sig} replayed clean under current flags (status: ${res.status}).`
+          : `Cluster ${sig} still diverges under current parity flags.`
       );
       await refreshAll();
     } catch (err) {
@@ -336,6 +346,8 @@ export default function App() {
             treat_null_equal_empty: nullEqEmpty,
           },
           max_mismatch_rate_pct: Number(slaPct),
+          max_error_rate_pct: Number(errorSlaPct),
+          max_p95_ratio: Number(maxP95Ratio),
           breaker_window: Number(breakerWindow),
           sample_rate_pct: Number(sampleRatePct),
         }),
@@ -516,7 +528,7 @@ export default function App() {
               <div>
                 <h2 className="text-sm font-semibold text-white">Canary Cutover Pipeline (Server-Enforced Safety Gates)</h2>
                 <p className="text-xs text-slate-400">
-                  Customers are bucketed consistently via FNV-1a hash on <span className="font-mono">customer_id</span>. Automatic circuit breaker rolls back to legacy if recent mismatches exceed {st.max_mismatch_rate_pct.toFixed(1)}%.
+                  Customers are bucketed consistently via FNV-1a hash on <span className="font-mono">customer_id</span>. Triple-SLA circuit breaker rolls back to legacy if errors &gt; {st.max_error_rate_pct.toFixed(1)}%, mismatches &gt; {st.max_mismatch_rate_pct.toFixed(1)}%, or p95 &gt; {st.max_p95_ratio.toFixed(1)}× baseline (&gt;50 ms).
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -698,17 +710,18 @@ export default function App() {
                   <thead className="sticky top-0 bg-slate-950 text-[11px] text-slate-400">
                     <tr>
                       <th className="px-3 py-2">Request</th>
-                      <th className="px-3 py-2">Served By</th>
+                      <th className="px-3 py-2">Cohort</th>
+                      <th className="px-3 py-2">Served</th>
                       <th className="px-3 py-2">Result</th>
+                      <th className="px-3 py-2 text-right">Modern ms</th>
                       <th className="px-3 py-2 text-right">Legacy USD</th>
-                      <th className="px-3 py-2 text-right">Modern USD</th>
                       <th className="px-3 py-2 text-right">Drift</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/80 font-mono text-[11px]">
                     {(overview?.recent_executions ?? []).length === 0 && (
                       <tr>
-                        <td colSpan={6} className="px-3 py-10 text-center font-sans text-xs text-slate-500">
+                        <td colSpan={7} className="px-3 py-10 text-center font-sans text-xs text-slate-500">
                           Click <strong className="text-cyan-300">Run 200 Shadow Txns</strong> to stream traffic through both Legacy and Modern engines.
                         </td>
                       </tr>
@@ -716,20 +729,25 @@ export default function App() {
                     {(overview?.recent_executions ?? []).map((r) => (
                       <tr key={r.id}>
                         <td className="px-3 py-2 text-slate-200">{r.request_id}</td>
+                        <td className="px-3 py-2 text-slate-400 whitespace-nowrap">{r.region || '—'} · {r.currency || 'USD'}</td>
                         <td className="px-3 py-2">
                           <span className={`rounded px-1.5 py-0.5 text-[10px] ${r.served_engine === 'modern' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-300'}`}>
                             {r.served_engine}
                           </span>
                         </td>
                         <td className="px-3 py-2">
-                          {r.matched ? (
+                          {r.modern_error ? (
+                            <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-300">ERR</span>
+                          ) : r.matched ? (
                             <span className="text-emerald-400">MATCH</span>
                           ) : (
                             <span className="text-amber-300">{r.category}</span>
                           )}
                         </td>
+                        <td className={`px-3 py-2 text-right ${r.modern_latency_ms > 50 ? 'text-amber-300' : 'text-slate-400'}`}>
+                          {r.modern_latency_ms.toFixed(2)}
+                        </td>
                         <td className="px-3 py-2 text-right text-slate-300">{fmtUSD(r.legacy_usd_cents)}</td>
-                        <td className="px-3 py-2 text-right text-slate-200">{fmtUSD(r.modern_usd_cents)}</td>
                         <td className={`px-3 py-2 text-right ${r.dollar_drift_cents > 0 ? 'text-rose-300' : 'text-slate-500'}`}>
                           {r.dollar_drift_cents > 0 ? fmtUSD(r.dollar_drift_cents) : '—'}
                         </td>
@@ -1092,6 +1110,30 @@ export default function App() {
               />
             </label>
             <label className="space-y-1">
+              <span className="text-slate-300">Max Error Rate SLA (%)</span>
+              <input
+                type="number"
+                step={0.5}
+                min={0}
+                max={100}
+                value={errorSlaPct}
+                onChange={(e) => setErrorSlaPct(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-300">Max p95 Latency Ratio (×)</span>
+              <input
+                type="number"
+                step={0.5}
+                min={1}
+                max={20}
+                value={maxP95Ratio}
+                onChange={(e) => setMaxP95Ratio(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100"
+              />
+            </label>
+            <label className="space-y-1">
               <span className="text-slate-300">Circuit Breaker Window (txns)</span>
               <input
                 type="number"
@@ -1134,7 +1176,12 @@ export default function App() {
         <div className="space-y-5">
           {/* Signed Alert Webhooks */}
           <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5">
-            <h2 className="text-sm font-semibold text-white">Signed Incident Alert Webhooks (HMAC-SHA256)</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-white">Signed Incident Alert Webhooks (HMAC-SHA256)</h2>
+              <span className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 font-mono text-[10px] text-slate-400">
+                target: {webhookTarget || 'internal://alert-sink'}
+              </span>
+            </div>
             <div className="overflow-x-auto rounded-xl border border-slate-800">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-950 text-[11px] text-slate-400">

@@ -36,6 +36,9 @@ func main() {
 	defer func() { _ = st.Close() }()
 
 	reg := metrics.NewRegistry()
+	if cfg.AlertWebhookURL != "" && cfg.AlertWebhookSecret == "migration-alert-hmac-secret" {
+		logger.Warn("default_webhook_secret_in_use", "target_url", cfg.AlertWebhookURL, "hint", "set ALERT_WEBHOOK_SECRET in production")
+	}
 	notifier := notify.NewDispatcher(cfg, st)
 	router := proxy.NewRouter(cfg, st, reg, logger)
 	router.SetNotifier(notifier)

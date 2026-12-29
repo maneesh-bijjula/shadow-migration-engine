@@ -29,6 +29,15 @@ func NewWorker(st *store.Store, reg *metrics.Registry) *Worker {
 	return &Worker{store: st, metrics: reg}
 }
 
+// Reset clears backfill jobs and chunk checksums only when no backfill run holds runMu.
+func (w *Worker) Reset(ctx context.Context) error {
+	if !w.runMu.TryLock() {
+		return ErrBackfillRunning
+	}
+	defer w.runMu.Unlock()
+	return w.store.ResetBackfill(ctx)
+}
+
 // Run executes or resumes a chunked historical backfill, verifying exact integer-cent totals
 // and canonical SHA-256 checksums per chunk and across the complete ledger.
 // Setting maxChunks > 0 pauses cleanly after N chunks to demonstrate crash/resume durability.

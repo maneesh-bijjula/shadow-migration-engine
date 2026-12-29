@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/maneesh-bijjula/shadow-migration-engine/internal/backfill"
@@ -34,7 +35,7 @@ type Server struct {
 	notifier *notify.Dispatcher
 	logger   *slog.Logger
 	handler  http.Handler
-	batchSeq int64
+	batchSeq atomic.Int64
 }
 
 func New(cfg config.Config, st *store.Store, router *proxy.Router, bf *backfill.Worker, reg *metrics.Registry, logger *slog.Logger) *Server {
@@ -331,8 +332,8 @@ func (s *Server) handleTrafficBatch(w http.ResponseWriter, r *http.Request) {
 		body.Count = 500
 	}
 	if body.Seed == 0 {
-		s.batchSeq++
-		body.Seed = time.Now().UnixNano()%100000 + s.batchSeq*997
+		seq := s.batchSeq.Add(1)
+		body.Seed = time.Now().UnixNano()%100000 + seq*997
 	}
 	reqs := engines.GenerateTrafficBatch(body.Count, body.Seed)
 	res, err := s.router.ExecuteBatchSync(r.Context(), reqs)
@@ -430,18 +431,25 @@ func (s *Server) handleClusterReplay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "corrupt sample legacy JSON"})
 		return
 	}
-	gotModern := engines.EvaluateModern(req, st.ParityFlags)
+	gotModern, err := s.router.EvaluateModern(r.Context(), req, st.ParityFlags)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "modern replay failed: " + err.Error()})
+		return
+	}
 	cmp := diff.CompareResponses(expectedLegacy, gotModern, st.Rules)
 	newStatus := c.Status
 	if cmp.Matched && c.Status == "open" {
+		if err := s.store.SetClusterStatus(r.Context(), sig, "fixed"); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 		newStatus = "fixed"
-		_ = s.store.SetClusterStatus(r.Context(), sig, "fixed")
 		_ = s.store.AppendAudit(r.Context(), "cluster_auto_fixed", actorFrom(r), "open", "fixed", fmt.Sprintf("Replay of %s matched under current parity flags.", sig))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"signature":  sig,
-		"matched":    cmp.Matched,
-		"status":     newStatus,
+		"signature":   sig,
+		"matched":     cmp.Matched,
+		"status":      newStatus,
 		"field_diffs": cmp.FieldDiffs,
 	})
 }
@@ -459,6 +467,7 @@ func (s *Server) handleReevaluateAllClusters(w http.ResponseWriter, r *http.Requ
 	}
 	checked := 0
 	fixed := 0
+	evalErrs := 0
 	for _, c := range items {
 		if c.Status != "open" {
 			continue
@@ -469,15 +478,22 @@ func (s *Server) handleReevaluateAllClusters(w http.ResponseWriter, r *http.Requ
 			continue
 		}
 		checked++
-		gotModern := engines.EvaluateModern(req, st.ParityFlags)
+		gotModern, err := s.router.EvaluateModern(r.Context(), req, st.ParityFlags)
+		if err != nil {
+			evalErrs++
+			continue
+		}
 		if cmp := diff.CompareResponses(expectedLegacy, gotModern, st.Rules); cmp.Matched {
+			if err := s.store.SetClusterStatus(r.Context(), c.Signature, "fixed"); err != nil {
+				evalErrs++
+				continue
+			}
 			fixed++
-			_ = s.store.SetClusterStatus(r.Context(), c.Signature, "fixed")
 		}
 	}
 	_ = s.store.AppendAudit(r.Context(), "clusters_reevaluated", actorFrom(r), fmt.Sprintf("%d open", checked), fmt.Sprintf("%d fixed", fixed),
-		fmt.Sprintf("Replayed %d open clusters against current parity flags; %d resolved to fixed.", checked, fixed))
-	writeJSON(w, http.StatusOK, map[string]int{"checked": checked, "fixed": fixed, "still_open": checked - fixed})
+		fmt.Sprintf("Replayed %d open clusters against current parity flags; %d resolved to fixed (errors=%d).", checked, fixed, evalErrs))
+	writeJSON(w, http.StatusOK, map[string]int{"checked": checked, "fixed": fixed, "still_open": checked - fixed, "errors": evalErrs})
 }
 
 func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
@@ -536,21 +552,41 @@ func (s *Server) handleUpdateRules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "numeric_tolerance_cents must be >= 0"})
 		return
 	}
+	if body.MaxMismatchRatePct != nil && (*body.MaxMismatchRatePct < 0 || *body.MaxMismatchRatePct > 100) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "max_mismatch_rate_pct must be between 0 and 100"})
+		return
+	}
+	if body.MaxErrorRatePct != nil && (*body.MaxErrorRatePct < 0 || *body.MaxErrorRatePct > 100) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "max_error_rate_pct must be between 0 and 100"})
+		return
+	}
+	if body.MaxP95Ratio != nil && (*body.MaxP95Ratio < 1 || *body.MaxP95Ratio > 20) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "max_p95_ratio must be between 1 and 20"})
+		return
+	}
+	if body.BreakerWindow != nil && (*body.BreakerWindow < 5 || *body.BreakerWindow > 500) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "breaker_window must be between 5 and 500"})
+		return
+	}
+	if body.SampleRatePct != nil && (*body.SampleRatePct < 1 || *body.SampleRatePct > 100) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "sample_rate_pct must be between 1 and 100"})
+		return
+	}
 	st, err := s.store.MutateState(r.Context(), func(cur *store.MigrationState) error {
 		cur.Rules = body.Rules
-		if body.MaxMismatchRatePct != nil && *body.MaxMismatchRatePct >= 0 && *body.MaxMismatchRatePct <= 100 {
+		if body.MaxMismatchRatePct != nil {
 			cur.MaxMismatchRatePct = *body.MaxMismatchRatePct
 		}
-		if body.MaxErrorRatePct != nil && *body.MaxErrorRatePct >= 0 && *body.MaxErrorRatePct <= 100 {
+		if body.MaxErrorRatePct != nil {
 			cur.MaxErrorRatePct = *body.MaxErrorRatePct
 		}
-		if body.MaxP95Ratio != nil && *body.MaxP95Ratio >= 1 && *body.MaxP95Ratio <= 20 {
+		if body.MaxP95Ratio != nil {
 			cur.MaxP95Ratio = *body.MaxP95Ratio
 		}
-		if body.BreakerWindow != nil && *body.BreakerWindow >= 5 && *body.BreakerWindow <= 500 {
+		if body.BreakerWindow != nil {
 			cur.BreakerWindow = *body.BreakerWindow
 		}
-		if body.SampleRatePct != nil && *body.SampleRatePct >= 1 && *body.SampleRatePct <= 100 {
+		if body.SampleRatePct != nil {
 			cur.SampleRatePct = *body.SampleRatePct
 		}
 		return nil
@@ -559,7 +595,7 @@ func (s *Server) handleUpdateRules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	_ = s.store.AppendAudit(r.Context(), "rules_updated", actorFrom(r), "", fmt.Sprintf("tol=%d¢ sla=%.1f%%", st.Rules.NumericToleranceCents, st.MaxMismatchRatePct), "Updated equivalence rules & canary SLA.")
+	_ = s.store.AppendAudit(r.Context(), "rules_updated", actorFrom(r), "", fmt.Sprintf("tol=%d¢ sla=%.1f%% err=%.1f%% p95=%.1fx", st.Rules.NumericToleranceCents, st.MaxMismatchRatePct, st.MaxErrorRatePct, st.MaxP95Ratio), "Updated equivalence rules & canary SLA.")
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -580,8 +616,14 @@ func (s *Server) handleCutoverAdvance(w http.ResponseWriter, r *http.Request) {
 	var gateBlockers []string
 	errGateBlocked := errors.New("gate blocked")
 	st, err := s.store.MutateState(r.Context(), func(cur *store.MigrationState) error {
-		sum, _ := s.store.GetShadowSummary(r.Context(), cur.BreakerWindow)
-		job, _ := s.store.GetLatestBackfillJob(r.Context())
+		sum, err := s.store.GetShadowSummary(r.Context(), cur.BreakerWindow)
+		if err != nil {
+			return err
+		}
+		job, err := s.store.GetLatestBackfillJob(r.Context())
+		if err != nil {
+			return err
+		}
 		gateBlockers = evaluateGateBlockers(*cur, sum, job)[target]
 		if len(gateBlockers) > 0 {
 			return errGateBlocked
@@ -662,7 +704,10 @@ func (s *Server) handleRunBackfill(w http.ResponseWriter, r *http.Request) {
 		ChunkSize int64 `json:"chunk_size"`
 		MaxChunks int   `json:"max_chunks"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid backfill JSON"})
+		return
+	}
 	job, err := s.backfill.Run(r.Context(), body.ChunkSize, body.MaxChunks, actorFrom(r))
 	if err != nil {
 		if errors.Is(err, backfill.ErrBackfillRunning) {
@@ -686,7 +731,11 @@ func (s *Server) handleRunBackfill(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResetBackfill(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.ResetBackfill(r.Context()); err != nil {
+	if err := s.backfill.Reset(r.Context()); err != nil {
+		if errors.Is(err, backfill.ErrBackfillRunning) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}

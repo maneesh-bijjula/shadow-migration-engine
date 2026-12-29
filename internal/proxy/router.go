@@ -152,6 +152,11 @@ func (r *Router) HandleQuote(ctx context.Context, req engines.QuoteRequest) (eng
 	if serveModern {
 		primaryEng = "modern"
 		primaryResp, err = r.callModern(ctx, req, st.ParityFlags)
+		if err != nil {
+			modernLatMS := float64(time.Since(t0).Microseconds()) / 1000.0
+			r.recordModernPrimaryError(ctx, req, st, modernLatMS)
+			return engines.QuoteResponse{}, primaryEng, err
+		}
 	} else {
 		primaryResp, err = r.callLegacy(ctx, req)
 	}
@@ -208,6 +213,17 @@ func (r *Router) ExecuteBatchSync(ctx context.Context, reqs []engines.QuoteReque
 			primaryEng = "modern"
 			servedModern++
 			primaryResp, err = r.callModern(ctx, req, st.ParityFlags)
+			if err != nil {
+				modernLatMS := float64(time.Since(t0).Microseconds()) / 1000.0
+				elapsed := time.Since(t0)
+				r.metrics.ObserveProxy(primaryEng, elapsed.Seconds())
+				tripped := r.recordModernPrimaryError(ctx, req, st, modernLatMS)
+				mismatched++
+				if tripped {
+					trippedNow = true
+				}
+				continue
+			}
 		} else {
 			servedLegacy++
 			primaryResp, err = r.callLegacy(ctx, req)
@@ -313,10 +329,54 @@ func (r *Router) compareAndRecord(ctx context.Context, task shadowTask) (bool, b
 	}
 
 	tripped := false
-	if task.state.Stage != store.StageShadow && (!cmp.Matched || (task.state.ParityFlags.InjectV2LatencyMS > 0 && modernLatMS > 50)) {
+	if task.state.Stage != store.StageShadow && (!cmp.Matched || modernErr || modernLatMS > 50.0) {
 		tripped = r.evaluateCircuitBreaker(ctx)
 	}
 	return cmp.Matched, tripped
+}
+
+func (r *Router) recordModernPrimaryError(ctx context.Context, req engines.QuoteRequest, st store.MigrationState, modernLatMS float64) bool {
+	tLeg := time.Now()
+	legacyResp, err := r.callLegacy(ctx, req)
+	legacyLatMS := float64(time.Since(tLeg).Microseconds()) / 1000.0
+	if err != nil {
+		legacyResp = engines.QuoteResponse{RequestID: req.RequestID, Currency: req.Currency}
+	}
+	cmp := diff.ComparisonResult{
+		Matched:          false,
+		ClusterSignature: "sig-modern-err",
+		ClusterLabel:     "Modern Engine Timeout / Error",
+		Category:         "modern_upstream_error",
+		DollarDriftCents: legacyResp.SettledUSDCents,
+	}
+	r.metrics.RecordDiff(false, cmp.Category)
+	redacted := diff.RedactRequest(req)
+	rec := store.ShadowRecord{
+		RequestID:        req.RequestID,
+		CustomerID:       req.CustomerID,
+		Region:           req.Region,
+		Currency:         req.Currency,
+		ServedEngine:     "modern",
+		Matched:          false,
+		ClusterSignature: cmp.ClusterSignature,
+		Category:         cmp.Category,
+		DollarDriftCents: cmp.DollarDriftCents,
+		LegacyTotalCents: legacyResp.TotalCents,
+		LegacyUSDCents:   legacyResp.SettledUSDCents,
+		LatencyMS:        legacyLatMS,
+		ModernLatencyMS:  modernLatMS,
+		ModernError:      true,
+	}
+	if err := r.store.RecordShadowOutcome(ctx, rec, cmp, redacted, legacyResp, engines.QuoteResponse{}); err != nil {
+		if r.logger != nil {
+			r.logger.Warn("shadow_record_failed", "request_id", req.RequestID, "error", err.Error())
+		}
+		return false
+	}
+	if st.Stage != store.StageShadow {
+		return r.evaluateCircuitBreaker(ctx)
+	}
+	return false
 }
 
 func (r *Router) evaluateCircuitBreaker(ctx context.Context) bool {
@@ -326,6 +386,7 @@ func (r *Router) evaluateCircuitBreaker(ctx context.Context) bool {
 	var trippedNow bool
 	var prevStage string
 	var rate float64
+	var errRate float64
 	var recentTotal int64
 	var reason string
 
@@ -337,24 +398,42 @@ func (r *Router) evaluateCircuitBreaker(ctx context.Context) bool {
 		if win < 5 {
 			win = 5
 		}
-		sum, err := r.store.GetShadowSummary(ctx, win)
-		if err != nil || sum.RecentTotal < int64(win) {
+		recent, err := r.store.ListRecentShadow(ctx, win)
+		if err != nil || len(recent) < win {
 			return nil
 		}
-		rate = (float64(sum.RecentMismatched) / float64(sum.RecentTotal)) * 100.0
-		recentTotal = sum.RecentTotal
-
-		if rate > st.MaxMismatchRatePct {
-			reason = fmt.Sprintf("Auto-rollback tripped: %.1f%% mismatch rate over last %d requests exceeded %.1f%% SLA.", rate, sum.RecentTotal, st.MaxMismatchRatePct)
-		} else if recent, err := r.store.ListRecentShadow(ctx, win); err == nil && len(recent) >= win {
-			var slowCount int
-			for _, rec := range recent {
-				if rec.ModernLatencyMS > 50.0 {
-					slowCount++
-				}
+		var mismatched, modernErrs int64
+		legLats := make([]float64, 0, len(recent))
+		modLats := make([]float64, 0, len(recent))
+		for _, rec := range recent {
+			if !rec.Matched {
+				mismatched++
 			}
-			if float64(slowCount)/float64(len(recent)) > 0.5 && st.MaxP95Ratio > 0 {
-				reason = fmt.Sprintf("Auto-rollback tripped: latency SLA breach (%d/%d recent modern calls > 50ms).", slowCount, len(recent))
+			if rec.ModernError {
+				modernErrs++
+			}
+			legLats = append(legLats, rec.LatencyMS)
+			modLats = append(modLats, rec.ModernLatencyMS)
+		}
+		recentTotal = int64(len(recent))
+		rate = (float64(mismatched) / float64(recentTotal)) * 100.0
+		errRate = (float64(modernErrs) / float64(recentTotal)) * 100.0
+
+		if errRate > st.MaxErrorRatePct {
+			reason = fmt.Sprintf("Auto-rollback tripped: modern error rate %.1f%% (%d/%d) exceeded %.1f%% SLA.", errRate, modernErrs, recentTotal, st.MaxErrorRatePct)
+		} else if rate > st.MaxMismatchRatePct {
+			reason = fmt.Sprintf("Auto-rollback tripped: %.1f%% mismatch rate over last %d requests exceeded %.1f%% SLA.", rate, recentTotal, st.MaxMismatchRatePct)
+		} else if st.MaxP95Ratio > 0 {
+			legP95 := store.Percentile(legLats, 95)
+			modP95 := store.Percentile(modLats, 95)
+			baseP95 := legP95
+			if baseP95 < 1.0 {
+				baseP95 = 1.0
+			}
+			ratio := modP95 / baseP95
+			// Apply a 50ms floor so normal sub-millisecond GC jitter never causes false rollbacks.
+			if modP95 > 50.0 && ratio > st.MaxP95Ratio {
+				reason = fmt.Sprintf("Auto-rollback tripped: latency SLA breach (modern p95=%.1fms, %.1fx baseline > %.1fx limit).", modP95, ratio, st.MaxP95Ratio)
 			}
 		}
 		if reason == "" {
@@ -379,14 +458,21 @@ func (r *Router) evaluateCircuitBreaker(ctx context.Context) bool {
 			"from_stage":   prevStage,
 			"to_stage":     store.StageShadow,
 			"mismatch_pct": rate,
+			"error_pct":    errRate,
 			"window":       recentTotal,
 			"reason":       reason,
 		})
 	}
 	if r.logger != nil {
-		r.logger.Error("circuit_breaker_tripped", "from_stage", prevStage, "mismatch_pct", rate, "window", recentTotal, "reason", reason)
+		r.logger.Error("circuit_breaker_tripped", "from_stage", prevStage, "mismatch_pct", rate, "error_pct", errRate, "window", recentTotal, "reason", reason)
 	}
 	return true
+}
+
+// EvaluateModern evaluates the modern candidate via the configured external HTTP upstream
+// when MODERN_UPSTREAM_URL is set, otherwise using the built-in billing engine.
+func (r *Router) EvaluateModern(ctx context.Context, req engines.QuoteRequest, flags engines.ParityFlags) (engines.QuoteResponse, error) {
+	return r.callModern(ctx, req, flags)
 }
 
 func (r *Router) callLegacy(ctx context.Context, req engines.QuoteRequest) (engines.QuoteResponse, error) {

@@ -11,7 +11,7 @@ A field-tested sequence for migrating live enterprise workloads off brittle lega
 1. Ignore non-deterministic fields (`$.computed_at`, `$.engine_version`, `$.request_id`) and mark order-independent arrays (`$.tax_lines`).
 2. Review top clusters ranked by **total `$` drift × occurrence count** — never chase one-off logs when 4 signatures explain 98% of discrepancies.
 3. For each cluster, either:
-   - Fix the Modern engine parity flag/implementation,
+   - Fix the Modern engine parity flag/implementation and run **Replay / Re-verify All Open** (`POST /api/clusters/reevaluate`) to auto-resolve fixed signatures without clearing history,
    - Formally record an **Accepted Drift** sign-off with Finance/Legal (e.g., intentionally moving to banker's rounding), and
    - Export the generated Go regression test into CI so fixed parity never regresses.
 
@@ -24,7 +24,7 @@ A field-tested sequence for migrating live enterprise workloads off brittle lega
 1. **`shadow → canary_5`:** Sticky FNV-1a consistent hashing pins 5% of `customer_id` traffic to Modern while Legacy shadows. Requires recent mismatch rate `<= SLA`.
 2. **`canary_5 → canary_25`:** Requires completed zero-drift historical backfill checksum.
 3. **`canary_25 → full_100`:** Requires zero `open` mismatch clusters.
-4. **Automatic Rollback:** If the sliding mismatch window exceeds `max_mismatch_rate_pct`, the circuit breaker atomically snaps traffic to `shadow` (`0%` Modern) and records `circuit_breaker_trip` in the immutable audit ledger.
+4. **Automatic Triple-SLA Rollback:** If the sliding window breaches `max_error_rate_pct`, `max_mismatch_rate_pct`, or `max_p95_ratio` (with a `50 ms` floor to ignore sub-millisecond GC jitter), the circuit breaker atomically snaps traffic to `shadow` (`0%` Modern), records `circuit_breaker_trip` in the immutable audit ledger, and dispatches an HMAC-SHA256 signed alert webhook.
 
 ## Phase 5 — Reverse Shadow & Decommission
 Keep Legacy shadowing in reverse at `full_100` for one full billing cycle (30 days) before turning off the legacy service.

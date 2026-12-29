@@ -294,15 +294,16 @@ func (s *Store) seedDefaults(ctx context.Context) error {
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM migration_state WHERE id = 1").Scan(&count); err != nil {
 		return err
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := utcNow()
 	if count == 0 {
 		flagsJSON, _ := json.Marshal(engines.ParityFlags{})
 		rulesJSON, _ := json.Marshal(diff.DefaultRules())
 		_, err := s.db.ExecContext(ctx, s.rebind(`
 			INSERT INTO migration_state (
 				id, stage, canary_pct, sample_rate_pct, max_mismatch_rate_pct,
+				max_error_rate_pct, max_p95_ratio,
 				breaker_window, breaker_tripped, breaker_reason, parity_flags_json, rules_json, updated_at
-			) VALUES (1, ?, 0, 100, 2.0, 20, 0, '', ?, ?, ?)
+			) VALUES (1, ?, 0, 100, 2.0, 1.0, 3.0, 20, 0, '', ?, ?, ?)
 		`), StageShadow, string(flagsJSON), string(rulesJSON), now)
 		if err != nil {
 			return fmt.Errorf("seed migration_state: %w", err)
@@ -383,7 +384,7 @@ func (s *Store) updateStateLocked(ctx context.Context, st MigrationState) error 
 	if st.BreakerTripped {
 		tripped = 1
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := utcNow()
 	_, err := s.db.ExecContext(ctx, s.rebind(`
 		UPDATE migration_state SET
 			stage = ?, canary_pct = ?, sample_rate_pct = ?, max_mismatch_rate_pct = ?,
@@ -427,7 +428,7 @@ func (s *Store) RecordShadowOutcome(
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := utcNow()
 	if rec.ID == "" {
 		rec.ID = newID("shd")
 	}
@@ -523,6 +524,9 @@ func (s *Store) GetShadowSummary(ctx context.Context, recentWindow int) (ShadowS
 			}
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return sum, err
+	}
 	return sum, nil
 }
 
@@ -549,6 +553,9 @@ func (s *Store) ListClusters(ctx context.Context) ([]DiffCluster, error) {
 			return nil, err
 		}
 		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -635,6 +642,9 @@ func (s *Store) ListRecentShadow(ctx context.Context, limit int) ([]ShadowRecord
 		r.ModernError = errInt != 0
 		out = append(out, r)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -659,6 +669,9 @@ func (s *Store) FetchHistoricalChunk(ctx context.Context, afterSeq, limit int64)
 			return nil, err
 		}
 		out = append(out, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -687,7 +700,7 @@ func (s *Store) GetLatestBackfillJob(ctx context.Context) (*BackfillJob, error) 
 func (s *Store) UpsertBackfillJob(ctx context.Context, j BackfillJob) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	j.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	j.UpdatedAt = utcNow()
 	_, err := s.db.ExecContext(ctx, s.rebind(`
 		INSERT INTO backfill_jobs (
 			id, status, total_rows, processed_rows, matched_rows, mismatched_rows,
@@ -715,7 +728,7 @@ func (s *Store) UpsertBackfillJob(ctx context.Context, j BackfillJob) error {
 func (s *Store) RecordBackfillChunk(ctx context.Context, ch BackfillChunk) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	ch.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	ch.CreatedAt = utcNow()
 	_, err := s.db.ExecContext(ctx, s.rebind(`
 		INSERT INTO backfill_chunks (
 			job_id, chunk_index, start_seq, end_seq, row_count, mismatch_count,
@@ -755,6 +768,9 @@ func (s *Store) ListBackfillChunks(ctx context.Context, jobID string) ([]Backfil
 		}
 		out = append(out, c)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -779,7 +795,7 @@ func (s *Store) ResetBackfill(ctx context.Context) error {
 func (s *Store) AppendAudit(ctx context.Context, eventType, actor, fromState, toState, note string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := utcNow()
 	_, err := s.db.ExecContext(ctx, s.rebind(`
 		INSERT INTO cutover_audit_logs (id, event_type, actor, from_state, to_state, note, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -807,6 +823,9 @@ func (s *Store) ListAuditLogs(ctx context.Context, limit int) ([]AuditLog, error
 		}
 		out = append(out, a)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -817,7 +836,7 @@ func (s *Store) RecordWebhookDelivery(ctx context.Context, d WebhookDelivery) er
 		d.ID = newID("wh")
 	}
 	if d.CreatedAt == "" {
-		d.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		d.CreatedAt = utcNow()
 	}
 	_, err := s.db.ExecContext(ctx, s.rebind(`
 		INSERT INTO webhook_deliveries (
@@ -846,6 +865,9 @@ func (s *Store) ListWebhookDeliveries(ctx context.Context, limit int) ([]Webhook
 			return nil, err
 		}
 		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -918,6 +940,9 @@ func (s *Store) GetAnalytics(ctx context.Context) (AnalyticsSnapshot, error) {
 		} else {
 			cs.Mismatched++
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return snap, err
 	}
 
 	snap.ByRegion = finalizeCohorts(regMap)
@@ -1011,6 +1036,23 @@ func pctFloat(vals []float64, p float64) float64 {
 
 func round2(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+// TimestampLayout uses fixed 9-digit fractional UTC nanoseconds so lexicographical
+// SQL ORDER BY created_at matches chronological order across SQLite and PostgreSQL.
+const TimestampLayout = "2006-01-02T15:04:05.000000000Z"
+
+func FormatTS(t time.Time) string {
+	return t.UTC().Format(TimestampLayout)
+}
+
+func utcNow() string {
+	return FormatTS(time.Now())
+}
+
+// Percentile returns the nearest-rank percentile p in [0, 100] without mutating vals.
+func Percentile(vals []float64, p float64) float64 {
+	return pctFloat(vals, p)
 }
 
 func NewID(prefix string) string { return newID(prefix) }

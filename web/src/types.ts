@@ -47,6 +47,8 @@ export interface ShadowRecord {
   id: string;
   request_id: string;
   customer_id: string;
+  region: string;
+  currency: string;
   served_engine: string;
   matched: boolean;
   cluster_signature: string;
@@ -57,6 +59,8 @@ export interface ShadowRecord {
   legacy_usd_cents: number;
   modern_usd_cents: number;
   latency_ms: number;
+  modern_latency_ms: number;
+  modern_error: boolean;
   created_at: string;
 }
 

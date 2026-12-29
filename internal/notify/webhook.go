@@ -95,7 +95,7 @@ func (d *Dispatcher) Emit(ctx context.Context, eventType string, payload map[str
 		Status:          status,
 		Attempts:        attempts,
 		LastError:       lastErr,
-		CreatedAt:       time.Now().UTC().Format(time.RFC3339Nano),
+		CreatedAt:       store.FormatTS(time.Now()),
 	}
 	_ = d.store.RecordWebhookDelivery(ctx, del)
 	return del
