@@ -148,6 +148,7 @@ type Store struct {
 	db      *sql.DB
 	dialect string // "sqlite" or "postgres"
 	writeMu sync.Mutex
+	stateMu sync.Mutex
 }
 
 func Open(ctx context.Context, databaseURL string) (*Store, error) {
@@ -309,6 +310,12 @@ func (s *Store) GetState(ctx context.Context) (MigrationState, error) {
 }
 
 func (s *Store) UpdateState(ctx context.Context, st MigrationState) error {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.updateStateLocked(ctx, st)
+}
+
+func (s *Store) updateStateLocked(ctx context.Context, st MigrationState) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -328,6 +335,25 @@ func (s *Store) UpdateState(ctx context.Context, st MigrationState) error {
 	`), st.Stage, st.CanaryPct, st.SampleRatePct, st.MaxMismatchRatePct,
 		st.BreakerWindow, tripped, st.BreakerReason, string(flagsJSON), string(rulesJSON), now)
 	return err
+}
+
+// MutateState atomically applies fn to the singleton migration_state row under stateMu,
+// preventing lost-update races between concurrent parity, rule, cutover, and breaker calls.
+func (s *Store) MutateState(ctx context.Context, fn func(st *MigrationState) error) (MigrationState, error) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	st, err := s.GetState(ctx)
+	if err != nil {
+		return st, err
+	}
+	if err := fn(&st); err != nil {
+		return st, err
+	}
+	if err := s.updateStateLocked(ctx, st); err != nil {
+		return st, err
+	}
+	return st, nil
 }
 
 func (s *Store) RecordShadowOutcome(

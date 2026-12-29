@@ -14,7 +14,8 @@ COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/migration-engine ./cmd/engine
 
 FROM alpine:3.21
-RUN addgroup -S appgroup && adduser -S appuser -G appgroup \
+RUN apk add --no-cache tzdata \
+    && addgroup -S appgroup && adduser -S appuser -G appgroup \
     && mkdir -p /app/data \
     && chown -R appuser:appgroup /app
 WORKDIR /app
@@ -24,7 +25,8 @@ USER appuser
 
 ENV PORT=8080 \
     DATA_DIR=/app/data \
-    DATABASE_URL=sqlite:///app/data/migration.db
+    DATABASE_URL=sqlite:///app/data/migration.db \
+    SEED_DEMO_TRAFFIC=true
 
 EXPOSE 8080
 CMD ["/app/migration-engine"]

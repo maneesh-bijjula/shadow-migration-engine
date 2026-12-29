@@ -63,6 +63,13 @@ func NewRouter(cfg config.Config, st *store.Store, reg *metrics.Registry, logger
 	return r
 }
 
+// SetHTTPClient overrides the upstream HTTP client (useful for custom transports or tests).
+func (r *Router) SetHTTPClient(client *http.Client) {
+	if client != nil {
+		r.httpClient = client
+	}
+}
+
 // Shutdown drains queued shadow comparisons up to ctx deadline without blocking forever.
 func (r *Router) Shutdown(ctx context.Context) {
 	if !r.closed.CompareAndSwap(false, true) {
@@ -285,36 +292,45 @@ func (r *Router) evaluateCircuitBreaker(ctx context.Context) bool {
 	r.breakerMu.Lock()
 	defer r.breakerMu.Unlock()
 
-	st, err := r.store.GetState(ctx)
-	if err != nil || st.Stage == store.StageShadow || st.BreakerTripped {
-		return false
-	}
-	win := st.BreakerWindow
-	if win < 5 {
-		win = 5
-	}
-	sum, err := r.store.GetShadowSummary(ctx, win)
-	if err != nil || sum.RecentTotal < int64(win) {
-		return false
-	}
-	rate := (float64(sum.RecentMismatched) / float64(sum.RecentTotal)) * 100.0
-	if rate <= st.MaxMismatchRatePct {
-		return false
-	}
+	var trippedNow bool
+	var prevStage string
+	var rate float64
+	var recentTotal int64
+	var reason string
 
-	prevStage := st.Stage
-	reason := fmt.Sprintf("Auto-rollback tripped: %.1f%% mismatch rate over last %d requests exceeded %.1f%% SLA.", rate, sum.RecentTotal, st.MaxMismatchRatePct)
-	st.Stage = store.StageShadow
-	st.CanaryPct = 0
-	st.BreakerTripped = true
-	st.BreakerReason = reason
-	if err := r.store.UpdateState(ctx, st); err != nil {
+	_, err := r.store.MutateState(ctx, func(st *store.MigrationState) error {
+		if st.Stage == store.StageShadow || st.BreakerTripped {
+			return nil
+		}
+		win := st.BreakerWindow
+		if win < 5 {
+			win = 5
+		}
+		sum, err := r.store.GetShadowSummary(ctx, win)
+		if err != nil || sum.RecentTotal < int64(win) {
+			return nil
+		}
+		rate = (float64(sum.RecentMismatched) / float64(sum.RecentTotal)) * 100.0
+		if rate <= st.MaxMismatchRatePct {
+			return nil
+		}
+		recentTotal = sum.RecentTotal
+		prevStage = st.Stage
+		reason = fmt.Sprintf("Auto-rollback tripped: %.1f%% mismatch rate over last %d requests exceeded %.1f%% SLA.", rate, sum.RecentTotal, st.MaxMismatchRatePct)
+		st.Stage = store.StageShadow
+		st.CanaryPct = 0
+		st.BreakerTripped = true
+		st.BreakerReason = reason
+		trippedNow = true
+		return nil
+	})
+	if err != nil || !trippedNow {
 		return false
 	}
 	_ = r.store.AppendAudit(ctx, "circuit_breaker_trip", "circuit-breaker", prevStage, store.StageShadow, reason)
 	r.metrics.RecordBreakerTrip()
 	if r.logger != nil {
-		r.logger.Error("circuit_breaker_tripped", "from_stage", prevStage, "mismatch_pct", rate, "window", sum.RecentTotal)
+		r.logger.Error("circuit_breaker_tripped", "from_stage", prevStage, "mismatch_pct", rate, "window", recentTotal)
 	}
 	return true
 }

@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -74,9 +75,13 @@ func maskEmail(email string) string {
 	return local[:1] + "***@" + parts[1]
 }
 
-// CompareResponses runs canonical recursive JSON comparison honoring EquivalenceRules,
-// calculates exact minor-unit dollar drift, and assigns a deterministic root-cause signature.
+// CompareResponses runs zero-reflection fast-path comparison when comparing QuoteResponse
+// structs directly, falling back to canonical recursive JSON comparison (with exact json.Number
+// precision) whenever custom ignore paths or unexpected shapes are configured.
 func CompareResponses(legacy, modern engines.QuoteResponse, rules EquivalenceRules) ComparisonResult {
+	if canUseTypedFastPath(rules) {
+		return compareQuotesTyped(legacy, modern, rules)
+	}
 	lRaw, err1 := toGenericMap(legacy)
 	mRaw, err2 := toGenericMap(modern)
 	if err1 != nil || err2 != nil {
@@ -131,13 +136,178 @@ func CompareResponses(legacy, modern engines.QuoteResponse, rules EquivalenceRul
 	}
 }
 
+func canUseTypedFastPath(rules EquivalenceRules) bool {
+	for _, p := range rules.IgnorePaths {
+		t := strings.TrimSpace(p)
+		if t != "" && t != "$.computed_at" && t != "$.engine_version" && t != "$.request_id" {
+			return false
+		}
+	}
+	for _, p := range rules.UnorderedArrayPaths {
+		t := strings.TrimSpace(p)
+		if t != "" && t != "$.tax_lines" {
+			return false
+		}
+	}
+	return true
+}
+
+func compareQuotesTyped(legacy, modern engines.QuoteResponse, rules EquivalenceRules) ComparisonResult {
+	var diffs []FieldDiff
+	cmpInt := func(path string, lv, mv int64) {
+		if lv == mv {
+			return
+		}
+		delta := mv - lv
+		if absInt64(delta) <= rules.NumericToleranceCents {
+			return
+		}
+		diffs = append(diffs, FieldDiff{Path: path, Legacy: lv, Modern: mv, Kind: "numeric_drift", DeltaNum: &delta})
+	}
+	cmpStr := func(path, lv, mv string) {
+		if lv != mv {
+			diffs = append(diffs, FieldDiff{Path: path, Legacy: lv, Modern: mv, Kind: "value_changed"})
+		}
+	}
+	cmpBoolPtr := func(path string, lv, mv *bool) {
+		if lv == nil && mv == nil {
+			return
+		}
+		if rules.TreatNullEqualEmpty && (lv == nil || mv == nil) {
+			return
+		}
+		if lv == nil {
+			diffs = append(diffs, FieldDiff{Path: path, Legacy: nil, Modern: *mv, Kind: "null_mismatch"})
+			return
+		}
+		if mv == nil {
+			diffs = append(diffs, FieldDiff{Path: path, Legacy: *lv, Modern: nil, Kind: "null_mismatch"})
+			return
+		}
+		if *lv != *mv {
+			diffs = append(diffs, FieldDiff{Path: path, Legacy: *lv, Modern: *mv, Kind: "value_changed"})
+		}
+	}
+	cmpStrPtr := func(path string, lv, mv *string) {
+		if lv == nil && mv == nil {
+			return
+		}
+		if rules.TreatNullEqualEmpty {
+			ls, ms := "", ""
+			if lv != nil {
+				ls = *lv
+			}
+			if mv != nil {
+				ms = *mv
+			}
+			if ls == "" && ms == "" {
+				return
+			}
+		}
+		if lv == nil {
+			diffs = append(diffs, FieldDiff{Path: path, Legacy: nil, Modern: *mv, Kind: "null_mismatch"})
+			return
+		}
+		if mv == nil {
+			diffs = append(diffs, FieldDiff{Path: path, Legacy: *lv, Modern: nil, Kind: "null_mismatch"})
+			return
+		}
+		if *lv != *mv {
+			diffs = append(diffs, FieldDiff{Path: path, Legacy: *lv, Modern: *mv, Kind: "value_changed"})
+		}
+	}
+
+	cmpStr("$.currency", legacy.Currency, modern.Currency)
+	cmpBoolPtr("$.discount_applied", legacy.DiscountApplied, modern.DiscountApplied)
+	cmpInt("$.discount_cents", legacy.DiscountCents, modern.DiscountCents)
+	if legacy.ErrorMessage != modern.ErrorMessage {
+		cmpStr("$.error_message", legacy.ErrorMessage, modern.ErrorMessage)
+	}
+	cmpStrPtr("$.promo_code_used", legacy.PromoCodeUsed, modern.PromoCodeUsed)
+	cmpInt("$.settled_usd_cents", legacy.SettledUSDCents, modern.SettledUSDCents)
+	cmpInt("$.subtotal_cents", legacy.SubtotalCents, modern.SubtotalCents)
+	cmpInt("$.tax_cents", legacy.TaxCents, modern.TaxCents)
+
+	// Compare tax_lines (unordered when $.tax_lines is configured).
+	unorderedTax := false
+	for _, p := range rules.UnorderedArrayPaths {
+		if strings.TrimSpace(p) == "$.tax_lines" {
+			unorderedTax = true
+			break
+		}
+	}
+	if len(legacy.TaxLines) != len(modern.TaxLines) {
+		diffs = append(diffs, FieldDiff{Path: "$.tax_lines", Legacy: len(legacy.TaxLines), Modern: len(modern.TaxLines), Kind: "value_changed"})
+	} else if len(legacy.TaxLines) > 0 {
+		lLines := legacy.TaxLines
+		mLines := modern.TaxLines
+		if unorderedTax {
+			lLines = make([]engines.TaxLineOutput, len(legacy.TaxLines))
+			copy(lLines, legacy.TaxLines)
+			mLines = make([]engines.TaxLineOutput, len(modern.TaxLines))
+			copy(mLines, modern.TaxLines)
+			sort.Slice(lLines, func(i, j int) bool {
+				if lLines[i].SKU != lLines[j].SKU {
+					return lLines[i].SKU < lLines[j].SKU
+				}
+				return lLines[i].TaxCents < lLines[j].TaxCents
+			})
+			sort.Slice(mLines, func(i, j int) bool {
+				if mLines[i].SKU != mLines[j].SKU {
+					return mLines[i].SKU < mLines[j].SKU
+				}
+				return mLines[i].TaxCents < mLines[j].TaxCents
+			})
+		}
+		for i := range lLines {
+			if lLines[i].SKU != mLines[i].SKU {
+				diffs = append(diffs, FieldDiff{Path: fmt.Sprintf("$.tax_lines[%d].sku", i), Legacy: lLines[i].SKU, Modern: mLines[i].SKU, Kind: "value_changed"})
+			}
+			cmpInt(fmt.Sprintf("$.tax_lines[%d].tax_cents", i), lLines[i].TaxCents, mLines[i].TaxCents)
+		}
+	}
+
+	cmpInt("$.total_cents", legacy.TotalCents, modern.TotalCents)
+
+	if len(diffs) == 0 {
+		return ComparisonResult{Matched: true}
+	}
+	sort.Slice(diffs, func(i, j int) bool { return diffs[i].Path < diffs[j].Path })
+	drift := absInt64(modern.TotalCents - legacy.TotalCents)
+	if usdDrift := absInt64(modern.SettledUSDCents - legacy.SettledUSDCents); usdDrift > drift {
+		drift = usdDrift
+	}
+	category, label := classifyCluster(diffs)
+	var sb strings.Builder
+	sb.WriteString(category)
+	sb.WriteByte('|')
+	for i, d := range diffs {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(d.Path)
+		sb.WriteByte(':')
+		sb.WriteString(d.Kind)
+	}
+	return ComparisonResult{
+		Matched:          false,
+		ClusterSignature: hashSig(sb.String()),
+		ClusterLabel:     label,
+		Category:         category,
+		DollarDriftCents: drift,
+		FieldDiffs:       diffs,
+	}
+}
+
 func toGenericMap(v any) (any, error) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
 	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
 	var out any
-	if err := json.Unmarshal(b, &out); err != nil {
+	if err := dec.Decode(&out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -169,6 +339,35 @@ func compareNode(
 	}
 
 	switch lv := lVal.(type) {
+	case json.Number:
+		mv, ok := mVal.(json.Number)
+		if !ok {
+			*out = append(*out, FieldDiff{Path: path, Legacy: lVal, Modern: mVal, Kind: "type_mismatch"})
+			return
+		}
+		li, lErr := lv.Int64()
+		mi, mErr := mv.Int64()
+		if lErr == nil && mErr == nil {
+			if li == mi {
+				return
+			}
+			delta := mi - li
+			if absInt64(delta) <= rules.NumericToleranceCents {
+				return
+			}
+			*out = append(*out, FieldDiff{Path: path, Legacy: li, Modern: mi, Kind: "numeric_drift", DeltaNum: &delta})
+			return
+		}
+		lf, _ := lv.Float64()
+		mf, _ := mv.Float64()
+		if lf == mf {
+			return
+		}
+		delta := int64(math.Round(mf - lf))
+		if absInt64(delta) <= rules.NumericToleranceCents {
+			return
+		}
+		*out = append(*out, FieldDiff{Path: path, Legacy: lf, Modern: mf, Kind: "numeric_drift", DeltaNum: &delta})
 	case float64:
 		mv, ok := mVal.(float64)
 		if !ok {

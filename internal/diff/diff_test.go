@@ -76,3 +76,20 @@ func BenchmarkCompareResponses(b *testing.B) {
 		_ = diff.CompareResponses(legs[idx], mods[idx], rules)
 	}
 }
+
+func BenchmarkCompareResponses_GenericJSON(b *testing.B) {
+	reqs := engines.GenerateTrafficBatch(100, 123)
+	rules := diff.DefaultRules()
+	rules.IgnorePaths = append(rules.IgnorePaths, "$.custom_extra")
+	legs := make([]engines.QuoteResponse, len(reqs))
+	mods := make([]engines.QuoteResponse, len(reqs))
+	for i, r := range reqs {
+		legs[i] = engines.EvaluateLegacy(r)
+		mods[i] = engines.EvaluateModern(r, engines.ParityFlags{})
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		idx := i % len(reqs)
+		_ = diff.CompareResponses(legs[idx], mods[idx], rules)
+	}
+}
